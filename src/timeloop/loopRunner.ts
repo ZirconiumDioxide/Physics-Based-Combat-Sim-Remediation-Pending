@@ -63,7 +63,7 @@ export function extractGhostFrame(
 
   const pelvisT = rig.parts.pelvis.translation();
   const pelvisR = rig.parts.pelvis.rotation();
-  const torsoT = rig.parts.torso.translation();
+  const torsoT = rig.parts.chest.translation();
   const headT = rig.parts.head.translation();
   const handLT = rig.parts.handL.translation();
   const handRT = rig.parts.handR.translation();

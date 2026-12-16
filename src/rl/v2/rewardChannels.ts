@@ -283,7 +283,7 @@ export function computeStepRewardChannels(params: {
     const selfWeapon = world.getWeaponRig(fighterId);
     const wT = getWeaponWorldTransform(selfWeapon);
     const tipPos = wT ? wT.position : selfRig.parts.handR.translation();
-    const oppTorso = oppRig.parts.torso.translation();
+    const oppTorso = oppRig.parts.chest.translation();
     const tipDist = Math.hypot(
       tipPos.x - oppTorso.x,
       tipPos.y - oppTorso.y,

@@ -230,7 +230,7 @@ export function evaluateSingleBout(
         const tipPosR = redWT
           ? redWT.position
           : redRig.parts.handR.translation();
-        const oppTorsoB = blueRig.parts.torso.translation();
+        const oppTorsoB = blueRig.parts.chest.translation();
         const tipDistR = Math.hypot(
           tipPosR.x - oppTorsoB.x,
           tipPosR.y - oppTorsoB.y,
@@ -253,7 +253,7 @@ export function evaluateSingleBout(
         const tipPosB = blueWT
           ? blueWT.position
           : blueRig.parts.handR.translation();
-        const oppTorsoR = redRig.parts.torso.translation();
+        const oppTorsoR = redRig.parts.chest.translation();
         const tipDistB = Math.hypot(
           tipPosB.x - oppTorsoR.x,
           tipPosB.y - oppTorsoR.y,
@@ -289,8 +289,8 @@ export function evaluateSingleBout(
         d < 2.6 &&
         neutralHandPositions.length < 32
       ) {
-        const torsoPos = redRig.parts.torso.translation();
-        const torsoRot = redRig.parts.torso.rotation();
+        const torsoPos = redRig.parts.chest.translation();
+        const torsoRot = redRig.parts.chest.rotation();
         const handPos = redRig.parts.handR.translation();
         const relWorld = subVec3(handPos, torsoPos);
         const relLocal = rotateVec3ByQuat(relWorld, quatConjugate(torsoRot));

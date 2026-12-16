@@ -224,7 +224,7 @@ export class ObservationBuilder {
     // 3. Current Visual Entity Snapshot -> pushed into delayed ring buffer
     const oppPelvis = oppRig.parts.pelvis.translation();
     const oppVel = oppRig.parts.pelvis.linvel();
-    const oppTorso = oppRig.parts.torso.translation();
+    const oppTorso = oppRig.parts.chest.translation();
     const oppHead = oppRig.parts.head.translation();
     const oppWTransform = getWeaponWorldTransform(oppWeapon);
     const oppWPos = oppWTransform ? oppWTransform.position : oppRig.parts.handR.translation();

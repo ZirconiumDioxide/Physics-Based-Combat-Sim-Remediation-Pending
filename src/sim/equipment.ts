@@ -3,12 +3,13 @@
 // off-hand grips, 2.2m spears/polearms, flanged maces, steel bucklers, and physical disarms.
 
 import type RAPIER from '@dimforge/rapier3d-compat';
+import type { BioenergeticsState } from './bioenergetics';
 import {
   type ColliderMeta,
   getFighterWeaponCollisionGroups,
   resolveFighterSlot,
 } from './collisionGroups';
-import { addVec3, clamp, crossVec3, lenVec3, rotateVec3ByQuat, subVec3 } from './math';
+import { addVec3, clamp, crossVec3, dotVec3, lenVec3, normalizeVec3, rotateVec3ByQuat, subVec3 } from './math';
 import type { MorphologyProfile } from './morphology';
 import {
   isLeftArmFunctionalForGrip,
@@ -29,6 +30,7 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0.22,
     centerOfMassY: 0.14,
     isBladed: true,
+    isDoubleEdged: true,
     isTwoHanded: false,
     hasShield: false,
     optimalRange: 1.38,
@@ -44,6 +46,7 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0.29,
     centerOfMassY: 0.16,
     isBladed: true,
+    isDoubleEdged: true,
     isTwoHanded: true,
     offhandAnchorY: -0.2,
     offhandGripOffset: { x: 0, y: -0.2, z: 0 },
@@ -63,10 +66,11 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0.06,
     centerOfMassY: 0.38,
     isBladed: true,
+    isDoubleEdged: true,
     isTwoHanded: true,
     isPolearm: true,
-    offhandAnchorY: 0.45,
-    offhandGripOffset: { x: 0, y: 0.45, z: 0 },
+    offhandAnchorY: 0.65,
+    offhandGripOffset: { x: 0, y: 0.65, z: 0 },
     hasShield: false,
     optimalRange: 2.18,
   },
@@ -81,6 +85,7 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0.21,
     centerOfMassY: 0.13,
     isBladed: true,
+    isDoubleEdged: true,
     isTwoHanded: false,
     hasShield: true,
     shieldRadius: 0.175, // 0.35 m diameter steel buckler
@@ -99,16 +104,17 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0.055,
     centerOfMassY: 0.42,
     isBladed: false,
+    isDoubleEdged: false,
     isBluntWeapon: true,
-    armorPenetration: 0.84,
+    armorPenetration: 0.28,
     isTwoHanded: false,
     hasShield: false,
     optimalRange: 1.24,
   },
   unarmed: {
     id: 'unarmed',
-    label: 'Unarmed (Boxing Gloves)',
-    mass: 0.45,
+    label: 'Unarmed (Bare-Knuckle)',
+    mass: 0,
     bladeLength: 0,
     bladeWidth: 0,
     bladeThickness: 0,
@@ -116,9 +122,45 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     crossguardWidth: 0,
     centerOfMassY: 0,
     isBladed: false,
+    isDoubleEdged: false,
+    isPaddedGlove: false,
     isTwoHanded: false,
     hasShield: false,
-    optimalRange: 0.76,
+    optimalRange: 0.72,
+  },
+  unarmed_bare: {
+    id: 'unarmed_bare',
+    label: 'Bare-Knuckle Fists',
+    mass: 0,
+    bladeLength: 0,
+    bladeWidth: 0,
+    bladeThickness: 0,
+    hiltLength: 0,
+    crossguardWidth: 0,
+    centerOfMassY: 0,
+    isBladed: false,
+    isDoubleEdged: false,
+    isPaddedGlove: false,
+    isTwoHanded: false,
+    hasShield: false,
+    optimalRange: 0.72,
+  },
+  boxing_gloves: {
+    id: 'boxing_gloves',
+    label: 'Boxing Gloves (12 oz)',
+    mass: 0.68,
+    bladeLength: 0,
+    bladeWidth: 0,
+    bladeThickness: 0,
+    hiltLength: 0,
+    crossguardWidth: 0,
+    centerOfMassY: 0,
+    isBladed: false,
+    isDoubleEdged: false,
+    isPaddedGlove: true,
+    isTwoHanded: false,
+    hasShield: false,
+    optimalRange: 0.78,
   },
 };
 
@@ -126,6 +168,14 @@ export const WEAPON_LIST: WeaponSpec[] = Object.values(WEAPON_SPECS);
 
 export function getWeaponSpec(id: WeaponPresetId): WeaponSpec {
   return WEAPON_SPECS[id];
+}
+
+export function isUnarmedPreset(id: WeaponPresetId): boolean {
+  return id === 'unarmed' || id === 'unarmed_bare' || id === 'boxing_gloves';
+}
+
+export function isPaddedGlovePreset(id: WeaponPresetId): boolean {
+  return id === 'boxing_gloves' || Boolean(WEAPON_SPECS[id]?.isPaddedGlove);
 }
 
 /**
@@ -203,6 +253,15 @@ export interface WeaponWorldTransform {
   angvel: Vec3;
 }
 
+export interface WeaponBladeSegment {
+  hilt: Vec3;
+  tip: Vec3;
+  rotation: Quat;
+  linvel: Vec3;
+  angvel: Vec3;
+  radius: number;
+}
+
 export interface EquippedWeaponRig {
   fighterId: FighterId;
   team: TeamId;
@@ -225,6 +284,12 @@ export interface EquippedWeaponRig {
   shieldBody: RAPIER.RigidBody | null;
   shieldCollider: RAPIER.Collider | null;
   shieldJoint: RAPIER.ImpulseJoint | null;
+  /** True when buckler cylinder collider is compound-attached directly onto handL. */
+  shieldAttachedToHand: boolean;
+  /** Buckler center offset in handL local space while compound-attached. */
+  shieldOffset: Vec3;
+  /** Buckler face orientation (+Z = outward normal) in handL local space while compound-attached. */
+  shieldQuat: Quat;
   gloveColliders: RAPIER.Collider[];
   disarmed: boolean;
   offhandGripActive: boolean;
@@ -234,6 +299,8 @@ export interface EquippedWeaponRig {
   weaponTotalMass: number;
   /** Held weapon center-of-mass vector in handR local coordinates (m). */
   weaponComInHand: Vec3;
+  /** Held weapon center-of-mass vector in weapon local coordinates (m). */
+  weaponComInWeapon: Vec3;
   /** Approximate rotational inertia (kg·m^2) about handR wrist for critical damping. */
   weaponEffectiveInertia: number;
 }
@@ -311,40 +378,41 @@ function buildWeaponColliderBlueprints(
   const totalMass = spec.mass * effectiveMassScale;
 
   if (spec.isPolearm) {
-    // Spear / Polearm (~1.8 kg, 2.2 m total: 1.86 m ash wood shaft + 0.34 m steel spearhead)
+    // Spear / Polearm (~1.8 kg, 2.2 m total: 1.42 kg ash wood shaft + 0.38 kg steel spearhead)
     const shaftLen = spec.shaftLength ?? 1.86;
     const headLen = spec.spearheadLength ?? 0.34;
     const shaftCenterY = 0.31; // butt at -0.62m, spearhead socket at +1.24m
     const headCenterY = shaftCenterY + shaftLen * 0.5 + headLen * 0.5;
+    const headMassFrac = 0.38 / 1.8;
+    const shaftMassFrac = 1 - headMassFrac;
 
     return [
       {
         kind: 'shaft',
-        collideWithOwnCore: true, // outside-flank spear grip keeps shaft clear; collider physically prevents torso pass-through
+        collideWithOwnCore: true,
         localPosInWeapon: { x: 0, y: shaftCenterY, z: 0 },
-        mass: totalMass * 0.62,
+        mass: totalMass * shaftMassFrac,
         friction: 0.42,
         restitution: 0.18,
         activeEvents: true,
         contactThreshold: 0.3,
-        // Thickened anti-tunneling shaft radius (>= 0.024m)
-        shape: { type: 'cylinder', hh: shaftLen * 0.5, r: 0.025 },
+        shape: { type: 'cylinder', hh: shaftLen * 0.5, r: 0.022 },
       },
       {
         kind: 'spearhead',
         collideWithOwnCore: true,
         localPosInWeapon: { x: 0, y: headCenterY, z: 0 },
-        mass: totalMass * 0.38,
+        mass: totalMass * headMassFrac,
         friction: 0.24,
         restitution: 0.2,
         activeEvents: true,
         contactThreshold: 0.15,
-        // Thickened anti-tunneling blade core (halfThickness >= 0.028m, halfWidth >= 0.034m)
+        // Slender spearhead paired with deterministic swept-segment anti-tunneling
         shape: {
           type: 'cuboid',
-          hx: Math.max(0.028, spec.bladeThickness * 2.2),
+          hx: 0.014,
           hy: headLen * 0.5,
-          hz: Math.max(0.034, spec.bladeWidth * 0.65),
+          hz: Math.max(0.022, spec.bladeWidth * 0.52),
         },
       },
     ];
@@ -383,50 +451,81 @@ function buildWeaponColliderBlueprints(
   }
 
   // Swords (Arming Sword, Longsword, Sword & Buckler):
-  // Visual blade remains sleek in Three.js, while physics blade core is thickened
-  // (halfThickness >= 0.028m, halfWidth >= 0.032m) to prevent single-substep rotational tunneling.
-  const bladeHalfY = spec.bladeLength * 0.5;
-  const bladeCenterY = spec.hiltLength * 0.35 + bladeHalfY;
+  // True historical Point of Balance (~0.13-0.16 m ahead of grip) using steel pommel counterweight
+  // + crossguard + distal-tapered 2-segment slender blade (strong 45% + foible 55%).
   const guardY = spec.hiltLength * 0.35;
+  const strongLen = spec.bladeLength * 0.45;
+  const strongCenterY = guardY + strongLen * 0.5;
+  const foibleLen = spec.bladeLength * 0.55;
+  const foibleCenterY = guardY + strongLen + foibleLen * 0.5;
+  const pommelY = spec.isTwoHanded ? -0.22 : -0.14;
+  const hiltCenterY = spec.isTwoHanded ? -0.05 : -0.03;
 
   return [
     {
       kind: 'blade',
       collideWithOwnCore: true,
-      localPosInWeapon: { x: 0, y: bladeCenterY, z: 0 },
-      mass: totalMass * 0.65,
+      localPosInWeapon: { x: 0, y: strongCenterY, z: 0 },
+      mass: totalMass * 0.39,
       friction: 0.28,
       restitution: 0.22,
       activeEvents: true,
       contactThreshold: 0.2,
       shape: {
         type: 'cuboid',
-        hx: Math.max(0.028, spec.bladeThickness * 2.4),
-        hy: bladeHalfY,
-        hz: Math.max(0.032, spec.bladeWidth * 0.72),
+        hx: 0.014,
+        hy: strongLen * 0.5,
+        hz: Math.max(0.022, spec.bladeWidth * 0.52),
+      },
+    },
+    {
+      kind: 'blade',
+      collideWithOwnCore: true,
+      localPosInWeapon: { x: 0, y: foibleCenterY, z: 0 },
+      mass: totalMass * 0.11,
+      friction: 0.26,
+      restitution: 0.22,
+      activeEvents: true,
+      contactThreshold: 0.2,
+      shape: {
+        type: 'cuboid',
+        hx: 0.013,
+        hy: foibleLen * 0.5,
+        hz: Math.max(0.018, spec.bladeWidth * 0.42),
       },
     },
     {
       kind: 'crossguard',
       collideWithOwnCore: false,
       localPosInWeapon: { x: 0, y: guardY, z: 0 },
-      mass: totalMass * 0.2,
+      mass: totalMass * 0.15,
       friction: 0.35,
       restitution: 0.2,
       activeEvents: true,
       contactThreshold: 0.2,
-      shape: { type: 'cuboid', hx: 0.024, hy: 0.022, hz: spec.crossguardWidth * 0.5 },
+      shape: { type: 'cuboid', hx: 0.018, hy: 0.018, hz: spec.crossguardWidth * 0.5 },
     },
     {
       kind: 'hilt',
       collideWithOwnCore: false,
-      localPosInWeapon: { x: 0, y: -spec.hiltLength * 0.15, z: 0 },
-      mass: totalMass * 0.15,
+      localPosInWeapon: { x: 0, y: hiltCenterY, z: 0 },
+      mass: totalMass * 0.1,
       friction: 0.5,
       restitution: 0.15,
       activeEvents: false,
       contactThreshold: 0.5,
-      shape: { type: 'cylinder', hh: spec.hiltLength * 0.5, r: 0.02 },
+      shape: { type: 'cylinder', hh: spec.hiltLength * 0.42, r: 0.019 },
+    },
+    {
+      kind: 'hilt',
+      collideWithOwnCore: false,
+      localPosInWeapon: { x: 0, y: pommelY, z: 0 },
+      mass: totalMass * 0.25,
+      friction: 0.42,
+      restitution: 0.22,
+      activeEvents: true,
+      contactThreshold: 0.3,
+      shape: { type: 'cylinder', hh: 0.022, r: 0.026 },
     },
   ];
 }
@@ -448,6 +547,7 @@ function createWeaponCollidersOnBody(
   colliders: RAPIER.Collider[];
   totalMass: number;
   comInBody: Vec3;
+  comInWeapon: Vec3;
   effectiveInertia: number;
 } {
   const blueprints = buildWeaponColliderBlueprints(spec, effectiveMassScale);
@@ -460,6 +560,9 @@ function createWeaponCollidersOnBody(
   let comX = 0;
   let comY = 0;
   let comZ = 0;
+  let wComX = 0;
+  let wComY = 0;
+  let wComZ = 0;
   let effectiveInertia = 0;
 
   for (const bp of blueprints) {
@@ -504,6 +607,9 @@ function createWeaponCollidersOnBody(
     comX += localPos.x * bp.mass;
     comY += localPos.y * bp.mass;
     comZ += localPos.z * bp.mass;
+    wComX += bp.localPosInWeapon.x * bp.mass;
+    wComY += bp.localPosInWeapon.y * bp.mass;
+    wComZ += bp.localPosInWeapon.z * bp.mass;
 
     const rSq =
       localPos.x * localPos.x +
@@ -514,11 +620,14 @@ function createWeaponCollidersOnBody(
     effectiveInertia += bp.mass * (rSq + (lenHalf * lenHalf) / 3);
   }
 
+  targetBody.recomputeMassPropertiesFromColliders();
+
   const invMass = totalMass > 1e-6 ? 1 / totalMass : 0;
   return {
     colliders,
     totalMass,
     comInBody: { x: comX * invMass, y: comY * invMass, z: comZ * invMass },
+    comInWeapon: { x: wComX * invMass, y: wComY * invMass, z: wComZ * invMass },
     effectiveInertia,
   };
 }
@@ -565,8 +674,163 @@ export function getWeaponWorldTransform(
 }
 
 /**
+ * Returns the world-space blade/head segment endpoints [hilt, tip] for swept-segment
+ * anti-tunneling detection on slender swords, spears, and maces.
+ */
+export function getWeaponBladeSegmentWorld(
+  rig: EquippedWeaponRig,
+): WeaponBladeSegment | null {
+  if (rig.disarmed || !rig.attachedToHand) return null;
+  if (!rig.spec.isBladed && !rig.spec.isBluntWeapon) return null;
+  const wTransform = getWeaponWorldTransform(rig);
+  if (!wTransform) return null;
+
+  let localStartY: number;
+  let localEndY: number;
+  let radius: number;
+
+  if (rig.spec.isPolearm) {
+    const shaftLen = rig.spec.shaftLength ?? 1.86;
+    const headLen = rig.spec.spearheadLength ?? 0.34;
+    const socketY = 0.31 + shaftLen * 0.5;
+    localStartY = socketY;
+    localEndY = socketY + headLen;
+    radius = Math.max(0.022, rig.spec.bladeWidth * 0.52);
+  } else if (rig.spec.isBluntWeapon) {
+    localStartY = 0.44;
+    localEndY = 0.58;
+    radius = 0.052;
+  } else {
+    const guardY = rig.spec.hiltLength * 0.35;
+    localStartY = guardY;
+    localEndY = guardY + rig.spec.bladeLength;
+    radius = Math.max(0.022, rig.spec.bladeWidth * 0.52);
+  }
+
+  const hilt = addVec3(
+    wTransform.position,
+    rotateVec3ByQuat({ x: 0, y: localStartY, z: 0 }, wTransform.rotation),
+  );
+  const tip = addVec3(
+    wTransform.position,
+    rotateVec3ByQuat({ x: 0, y: localEndY, z: 0 }, wTransform.rotation),
+  );
+  return {
+    hilt,
+    tip,
+    rotation: wTransform.rotation,
+    linvel: wTransform.linvel,
+    angvel: wTransform.angvel,
+    radius,
+  };
+}
+
+/**
+ * Exact closest-points distance between two finite 3D line segments [a0, a1] and [b0, b1].
+ */
+export function closestPointsBetweenSegments(
+  a0: Vec3,
+  a1: Vec3,
+  b0: Vec3,
+  b1: Vec3,
+): { distSq: number; pointA: Vec3; pointB: Vec3; s: number; t: number } {
+  const d1 = subVec3(a1, a0);
+  const d2 = subVec3(b1, b0);
+  const r = subVec3(a0, b0);
+  const a = dotVec3(d1, d1);
+  const e = dotVec3(d2, d2);
+  const f = dotVec3(d2, r);
+
+  let s = 0;
+  let t = 0;
+  if (a <= 1e-8 && e <= 1e-8) {
+    return { distSq: dotVec3(r, r), pointA: { ...a0 }, pointB: { ...b0 }, s: 0, t: 0 };
+  }
+  if (a <= 1e-8) {
+    s = 0;
+    t = clamp(f / e, 0, 1);
+  } else {
+    const c = dotVec3(d1, r);
+    if (e <= 1e-8) {
+      t = 0;
+      s = clamp(-c / a, 0, 1);
+    } else {
+      const b = dotVec3(d1, d2);
+      const denom = a * e - b * b;
+      s = denom !== 0 ? clamp((b * f - c * e) / denom, 0, 1) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = clamp(-c / a, 0, 1);
+      } else if (t > 1) {
+        t = 1;
+        s = clamp((b - c) / a, 0, 1);
+      }
+    }
+  }
+
+  const pointA = { x: a0.x + d1.x * s, y: a0.y + d1.y * s, z: a0.z + d1.z * s };
+  const pointB = { x: b0.x + d2.x * t, y: b0.y + d2.y * t, z: b0.z + d2.z * t };
+  const diff = subVec3(pointA, pointB);
+  return { distSq: dotVec3(diff, diff), pointA, pointB, s, t };
+}
+
+/**
+ * Deterministic swept-segment anti-tunneling detector checking the interpolated blade swath
+ * [prevHilt, prevTip] -> [currHilt, currTip] against a capsule/segment [targetA, targetB].
+ */
+export function detectSweptBladeSegmentHit(
+  prevBlade: { hilt: Vec3; tip: Vec3 },
+  currBlade: { hilt: Vec3; tip: Vec3 },
+  targetA: Vec3,
+  targetB: Vec3,
+  combinedRadius: number,
+): {
+  hit: boolean;
+  hitT: number;
+  bladeT: number;
+  contactPoint: Vec3;
+  contactNormal: Vec3;
+  bladePoint: Vec3;
+  dist: number;
+} | null {
+  const maxSq = combinedRadius * combinedRadius;
+  const lerpVec = (p: Vec3, q: Vec3, u: number): Vec3 => ({
+    x: p.x + (q.x - p.x) * u,
+    y: p.y + (q.y - p.y) * u,
+    z: p.z + (q.z - p.z) * u,
+  });
+
+  const steps = 6;
+  for (let i = 1; i <= steps; i++) {
+    const u = i / steps;
+    const h = lerpVec(prevBlade.hilt, currBlade.hilt, u);
+    const tip = lerpVec(prevBlade.tip, currBlade.tip, u);
+    const closest = closestPointsBetweenSegments(h, tip, targetA, targetB);
+    if (closest.distSq <= maxSq) {
+      const dist = Math.sqrt(closest.distSq);
+      const diff = subVec3(closest.pointA, closest.pointB);
+      const normal =
+        dist > 1e-5
+          ? { x: diff.x / dist, y: diff.y / dist, z: diff.z / dist }
+          : normalizeVec3(subVec3(prevBlade.tip, currBlade.tip));
+      return {
+        hit: true,
+        hitT: u,
+        bladeT: closest.s,
+        contactPoint: closest.pointB,
+        contactNormal: normal,
+        bladePoint: closest.pointA,
+        dist,
+      };
+    }
+  }
+  return null;
+}
+
+/**
  * Returns the world-space position of a two-handed weapon's explicit off-hand grip point
- * (`longsword`: lower grip/pommel ~0.20m below handR; `spear`: forward shaft ~0.55m ahead of anchor).
+ * (`longsword`: lower grip/pommel ~0.20m below handR; `spear`: forward shaft ~0.65m ahead of anchor).
  */
 export function getWeaponOffhandGripWorldPos(rig: EquippedWeaponRig): Vec3 | null {
   if (!rig.spec.isTwoHanded || rig.disarmed || !rig.attachedToHand) return null;
@@ -581,25 +845,60 @@ export function getWeaponOffhandGripWorldPos(rig: EquippedWeaponRig): Vec3 | nul
 }
 
 /**
- * Returns the unit outward surface normal of the held steel buckler face (+Z in shield frame).
+ * Returns the held buckler's world transform whether compound-attached to handL or standalone.
  */
-export function getBucklerWorldNormal(rig: EquippedWeaponRig): Vec3 | null {
+export function getShieldWorldTransform(
+  rig: EquippedWeaponRig,
+): WeaponWorldTransform | null {
   if (!rig.shieldBody) return null;
-  const rot = rig.shieldBody.rotation();
-  return rotateVec3ByQuat(
-    { x: 0, y: 0, z: 1 },
-    { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
-  );
+  if (rig.shieldAttachedToHand) {
+    const hPos = rig.shieldBody.translation();
+    const hRot = rig.shieldBody.rotation();
+    const hQuat: Quat = { x: hRot.x, y: hRot.y, z: hRot.z, w: hRot.w };
+    const hLin = rig.shieldBody.linvel();
+    const hAng = rig.shieldBody.angvel();
+
+    const worldRot = mulQuat(hQuat, rig.shieldQuat);
+    const worldOffset = rotateVec3ByQuat(rig.shieldOffset, hQuat);
+    const worldPos = addVec3(hPos, worldOffset);
+    const worldLin = addVec3(hLin, crossVec3(hAng, worldOffset));
+    return {
+      position: worldPos,
+      rotation: worldRot,
+      linvel: worldLin,
+      angvel: { x: hAng.x, y: hAng.y, z: hAng.z },
+    };
+  }
+  const sPos = rig.shieldBody.translation();
+  const sRot = rig.shieldBody.rotation();
+  const sLin = rig.shieldBody.linvel();
+  const sAng = rig.shieldBody.angvel();
+  return {
+    position: { x: sPos.x, y: sPos.y, z: sPos.z },
+    rotation: { x: sRot.x, y: sRot.y, z: sRot.z, w: sRot.w },
+    linvel: { x: sLin.x, y: sLin.y, z: sLin.z },
+    angvel: { x: sAng.x, y: sAng.y, z: sAng.z },
+  };
 }
 
 /**
- * Effective disarm threshold scaled by 1.9x whenever both hands actively grip a two-handed weapon
- * so Longsword and Spear clashes bind solidly instead of disarming on the first parry.
+ * Returns the unit outward surface normal of the held steel buckler face (+Z in shield frame).
+ */
+export function getBucklerWorldNormal(rig: EquippedWeaponRig): Vec3 | null {
+  const tf = getShieldWorldTransform(rig);
+  if (!tf) return null;
+  return rotateVec3ByQuat({ x: 0, y: 0, z: 1 }, tf.rotation);
+}
+
+/**
+ * Effective disarm resistance threshold scaled by 1.9x whenever both hands grip a 2H weapon,
+ * degraded on right-arm fracture/trauma, critical blood loss, or severe ATP-PCr depletion.
  */
 export function getEffectiveDisarmThreshold(
   rig: EquippedWeaponRig,
   baseDisarmThreshold: number,
   physiology?: PhysiologyState | null,
+  bioenergetics?: BioenergeticsState | null,
 ): number {
   let thresh = baseDisarmThreshold;
   if (rig.spec.isTwoHanded && rig.offhandGripActive && !rig.disarmed) {
@@ -619,6 +918,9 @@ export function getEffectiveDisarmThreshold(
     ) {
       thresh *= 0.25;
     }
+  }
+  if (bioenergetics) {
+    thresh *= clamp(0.55 + 0.45 * bioenergetics.atpPcrFraction, 0.55, 1.0);
   }
   return thresh;
 }
@@ -658,6 +960,9 @@ export function attachEquipmentToFighter(
     shieldBody: null,
     shieldCollider: null,
     shieldJoint: null,
+    shieldAttachedToHand: false,
+    shieldOffset: { x: 0, y: 0, z: 0 },
+    shieldQuat: { x: 0, y: 0, z: 0, w: 1 },
     gloveColliders: [],
     disarmed: false,
     offhandGripActive: initialTwoHanded ?? spec.isTwoHanded,
@@ -665,28 +970,32 @@ export function attachEquipmentToFighter(
     lastExternalImpulseDir: { x: 0, y: 1, z: 0 },
     weaponTotalMass: 0,
     weaponComInHand: { x: 0, y: 0, z: 0 },
+    weaponComInWeapon: { x: 0, y: 0, z: 0 },
     weaponEffectiveInertia: 0,
   };
 
-  // Unarmed: attach enlarged padded boxing glove colliders directly to both hands
-  if (preset === 'unarmed') {
+  // Unarmed split: bare-knuckle compact fist (0.048 m) vs 12 oz padded boxing gloves (0.085 m)
+  if (isUnarmedPreset(preset)) {
+    const isGloved = isPaddedGlovePreset(preset);
+    const fistRadius = isGloved ? 0.085 : 0.048;
+    const fistMass = (isGloved ? 0.34 : 0.02) * effectiveMassScale;
     const gloveGroups = getFighterWeaponCollisionGroups(slotIndex, false, false);
     for (const [handBody, partName] of [
       [handR, 'handR'] as const,
       [handL, 'handL'] as const,
     ]) {
       handBody.enableCcd(true);
-      const gloveDesc = rapier.ColliderDesc.ball(0.085)
-        .setMass(0.35 * effectiveMassScale)
-        .setFriction(0.65)
-        .setRestitution(0.28)
+      const fistDesc = rapier.ColliderDesc.ball(fistRadius)
+        .setMass(fistMass)
+        .setFriction(isGloved ? 0.65 : 0.55)
+        .setRestitution(isGloved ? 0.28 : 0.16)
         .setCollisionGroups(gloveGroups)
         .setActiveEvents(
           rapier.ActiveEvents.COLLISION_EVENTS |
             rapier.ActiveEvents.CONTACT_FORCE_EVENTS,
         )
         .setContactForceEventThreshold(0.5);
-      const gloveCol = world.createCollider(gloveDesc, handBody);
+      const gloveCol = world.createCollider(fistDesc, handBody);
       colliderRegistry.set(gloveCol.handle, {
         kind: 'fist',
         fighterId,
@@ -696,6 +1005,7 @@ export function attachEquipmentToFighter(
         weaponPreset: preset,
       });
       rig.gloveColliders.push(gloveCol);
+      handBody.recomputeMassPropertiesFromColliders();
     }
     return rig;
   }
@@ -723,50 +1033,33 @@ export function attachEquipmentToFighter(
   rig.attachedToHand = true;
   rig.weaponTotalMass = built.totalMass;
   rig.weaponComInHand = built.comInBody;
+  rig.weaponComInWeapon = built.comInWeapon;
   rig.weaponEffectiveInertia = built.effectiveInertia;
 
-  // Optional Steel Buckler Shield (0.35 m diameter) on Left Hand
+  // Compound Circular Cylindrical Steel Buckler (0.35 m diameter) directly on handL (zero joint flex)
   if (spec.hasShield && spec.shieldRadius) {
     const shieldGroups = getFighterWeaponCollisionGroups(slotIndex, false, false);
     const activeEvents =
       rapier.ActiveEvents.COLLISION_EVENTS |
       rapier.ActiveEvents.CONTACT_FORCE_EVENTS;
-    const identity = { x: 0, y: 0, z: 0, w: 1 };
-    const handLPos = handL.translation();
-    const handLRot = handL.rotation();
-    const handLQuat: Quat = {
-      x: handLRot.x,
-      y: handLRot.y,
-      z: handLRot.z,
-      w: handLRot.w,
-    };
-    const shieldPos = addVec3(
-      handLPos,
-      rotateVec3ByQuat(SHIELD_GRIP_LOCAL_OFFSET, handLQuat),
-    );
-    const shieldRot = mulQuat(handLQuat, SHIELD_GRIP_LOCAL_QUAT);
 
-    const shieldBodyDesc = rapier.RigidBodyDesc.dynamic()
-      .setTranslation(shieldPos.x, shieldPos.y, shieldPos.z)
-      .setRotation(shieldRot)
-      .setLinearDamping(0.3)
-      .setAngularDamping(0.4)
-      .setCcdEnabled(true);
-    const shieldBody = world.createRigidBody(shieldBodyDesc);
-
-    const shieldColDesc = rapier.ColliderDesc.cuboid(
-      spec.shieldRadius,
-      spec.shieldRadius,
-      0.026,
-    )
+    handL.enableCcd(true);
+    // Rapier cylinder has symmetry axis along +Y; Rx(180 deg) aligns face normal with handL -Y punch axis
+    const shieldColDesc = rapier.ColliderDesc.cylinder(0.018, spec.shieldRadius)
+      .setTranslation(
+        SHIELD_GRIP_LOCAL_OFFSET.x,
+        SHIELD_GRIP_LOCAL_OFFSET.y,
+        SHIELD_GRIP_LOCAL_OFFSET.z,
+      )
+      .setRotation({ x: 1, y: 0, z: 0, w: 0 })
       .setMass((spec.shieldMass ?? 1.25) * effectiveMassScale)
-      .setFriction(0.32)
-      .setRestitution(0.35)
+      .setFriction(0.34)
+      .setRestitution(0.38)
       .setCollisionGroups(shieldGroups)
       .setActiveEvents(activeEvents)
-      .setContactForceEventThreshold(0.15);
+      .setContactForceEventThreshold(0.2);
 
-    const shieldCol = world.createCollider(shieldColDesc, shieldBody);
+    const shieldCol = world.createCollider(shieldColDesc, handL);
     colliderRegistry.set(shieldCol.handle, {
       kind: 'shield',
       fighterId,
@@ -774,24 +1067,14 @@ export function attachEquipmentToFighter(
       slotIndex,
       weaponPreset: preset,
     });
+    handL.recomputeMassPropertiesFromColliders();
 
-    const shieldJointData = rapier.JointData.fixed(
-      SHIELD_GRIP_LOCAL_OFFSET,
-      SHIELD_GRIP_LOCAL_QUAT,
-      { x: 0, y: 0, z: 0 },
-      identity,
-    );
-    const shieldJoint = world.createImpulseJoint(
-      shieldJointData,
-      handL,
-      shieldBody,
-      true,
-    );
-    shieldJoint.setContactsEnabled(false);
-
-    rig.shieldBody = shieldBody;
+    rig.shieldBody = handL;
     rig.shieldCollider = shieldCol;
-    rig.shieldJoint = shieldJoint;
+    rig.shieldJoint = null;
+    rig.shieldAttachedToHand = true;
+    rig.shieldOffset = { ...SHIELD_GRIP_LOCAL_OFFSET };
+    rig.shieldQuat = { ...SHIELD_GRIP_LOCAL_QUAT };
   }
 
   return rig;
@@ -883,10 +1166,57 @@ export function applyTwoHandedOffhandGrip(
   return true;
 }
 
+export const DISARM_REF_LEVER_ARM_M = 0.45;
+
 /**
- * Accumulate real external collision impulse onto a held weapon (blade clashes, shield blocks,
- * arena/prop impacts). Never fed from internal kinematics or |v_weapon - v_hand| so fast swings
- * of long weapons in empty air can never self-disarm.
+ * Instantaneous lever-torque disarm evaluator:
+ * Computes wrench angular impulse (externalImpulse * leverArmM) against the fighter's instantaneous
+ * grip resistance (N·m·s), without accumulating across separated light contacts.
+ */
+export function evaluateLeverTorqueDisarm(
+  rapier: typeof RAPIER,
+  world: RAPIER.World,
+  rig: EquippedWeaponRig,
+  colliderRegistry: Map<number, ColliderMeta>,
+  externalImpulse: number,
+  leverArmM: number,
+  baseDisarmThreshold: number,
+  knockDirection: Vec3,
+  physiology?: PhysiologyState | null,
+  bioenergetics?: BioenergeticsState | null,
+): boolean {
+  if (rig.disarmed || !rig.attachedToHand || !rig.bladeBody) return false;
+  if (!Number.isFinite(externalImpulse) || externalImpulse <= 0) return false;
+
+  const effectiveLever = Math.max(0.08, Number.isFinite(leverArmM) ? leverArmM : DISARM_REF_LEVER_ARM_M);
+  const wrenchAngularImpulse = externalImpulse * effectiveLever;
+  const gripResistanceNmS =
+    getEffectiveDisarmThreshold(rig, baseDisarmThreshold, physiology, bioenergetics) *
+    DISARM_REF_LEVER_ARM_M;
+
+  rig.accumulatedStress = wrenchAngularImpulse / DISARM_REF_LEVER_ARM_M;
+  rig.lastExternalImpulseDir = {
+    x: knockDirection.x,
+    y: knockDirection.y,
+    z: knockDirection.z,
+  };
+
+  if (wrenchAngularImpulse < gripResistanceNmS) return false;
+  const disarmed = triggerPhysicalDisarm(
+    rapier,
+    world,
+    rig,
+    colliderRegistry,
+    knockDirection,
+  );
+  if (disarmed) {
+    rig.accumulatedStress = 0;
+  }
+  return disarmed;
+}
+
+/**
+ * Records a single-contact external impulse without cross-strike accumulation (deprecated HP-bar semantics removed).
  */
 export function accumulateWeaponContactImpulse(
   rig: EquippedWeaponRig,
@@ -895,7 +1225,7 @@ export function accumulateWeaponContactImpulse(
 ): void {
   if (rig.disarmed || !rig.attachedToHand || !rig.bladeBody) return;
   if (!Number.isFinite(externalImpulse) || externalImpulse <= 0) return;
-  rig.accumulatedStress += externalImpulse;
+  rig.accumulatedStress = externalImpulse;
   rig.lastExternalImpulseDir = {
     x: knockDirection.x,
     y: knockDirection.y,
@@ -904,8 +1234,7 @@ export function accumulateWeaponContactImpulse(
 }
 
 /**
- * Decay accumulated external weapon stress smoothly over time so isolated light taps do not
- * accumulate indefinitely across a bout.
+ * Decay transient weapon stress reading smoothly over time.
  */
 export function decayWeaponStress(rig: EquippedWeaponRig, dt: number): void {
   if (rig.accumulatedStress > 0) {
@@ -914,8 +1243,7 @@ export function decayWeaponStress(rig: EquippedWeaponRig, dt: number): void {
 }
 
 /**
- * Evaluate weapon disarm strictly from accumulated external contact impulses on the held weapon
- * (blade clashes, shield blocks, arena/prop strikes) — never from |v_weapon - v_hand|.
+ * Instantaneous single-impulse disarm check (delegates cleanly via getEffectiveDisarmThreshold).
  */
 export function checkDisarm(
   rapier: typeof RAPIER,
@@ -925,9 +1253,15 @@ export function checkDisarm(
   disarmThreshold: number,
   knockDirection?: Vec3,
   physiology?: PhysiologyState | null,
+  bioenergetics?: BioenergeticsState | null,
 ): boolean {
   if (rig.disarmed || !rig.attachedToHand || !rig.bladeBody) return false;
-  const effectiveThreshold = getEffectiveDisarmThreshold(rig, disarmThreshold, physiology);
+  const effectiveThreshold = getEffectiveDisarmThreshold(
+    rig,
+    disarmThreshold,
+    physiology,
+    bioenergetics,
+  );
   if (rig.accumulatedStress < effectiveThreshold) return false;
   const dir = knockDirection ?? rig.lastExternalImpulseDir;
   const disarmed = triggerPhysicalDisarm(
@@ -944,9 +1278,9 @@ export function checkDisarm(
 }
 
 /**
- * Physically disarms a fighter by detaching the compound weapon colliders from handR,
- * spawning a separate loose dynamic RigidBody at the exact world transform and velocity,
- * expanding collision filters, and applying a knock-out impulse + spin.
+ * Physically disarms a fighter by detaching the compound weapon colliders from handR and
+ * spawning a separate loose dynamic RigidBody conserving exact linear/angular momentum
+ * with a bounded contact-separation delta (zero pinball sky-launch impulses).
  */
 export function triggerPhysicalDisarm(
   rapier: typeof RAPIER,
@@ -966,6 +1300,7 @@ export function triggerPhysicalDisarm(
     world.removeCollider(col, true);
   }
   rig.bladeColliders = [];
+  rig.bladeBody.recomputeMassPropertiesFromColliders();
 
   // 2. Spawn loose dynamic weapon RigidBody at the exact world transform & velocity
   const looseBodyDesc = rapier.RigidBodyDesc.dynamic()
@@ -994,26 +1329,36 @@ export function triggerPhysicalDisarm(
     colliderRegistry,
   );
 
-  // 2. Spawn loose dynamic weapon RigidBody at the exact world transform & velocity
-  const massFactor = Math.max(1.0, rig.weaponTotalMass);
-  const knockLinDelta: Vec3 = {
-    x: (knockDirection.x * 3.8 * massFactor) / Math.max(0.5, built.totalMass),
-    y: (Math.max(2.2, knockDirection.y * 2.5 + 2.4) * massFactor) / Math.max(0.5, built.totalMass),
-    z: (knockDirection.z * 3.8 * massFactor) / Math.max(0.5, built.totalMass),
-  };
-  const invI = 1 / Math.max(0.08, built.effectiveInertia);
+  // Bounded momentum-conserving contact separation delta (<= 0.90 m/s total, y <= +0.50 m/s)
+  const kLen = lenVec3(knockDirection);
+  const nDir: Vec3 =
+    kLen > 1e-4
+      ? { x: knockDirection.x / kLen, y: knockDirection.y / kLen, z: knockDirection.z / kLen }
+      : { x: 0, y: 0.2, z: 0 };
+  const sepMag = 0.65;
+  let dx = nDir.x * sepMag;
+  let dy = clamp(nDir.y * 0.45, -0.35, 0.5);
+  let dz = nDir.z * sepMag;
+  const totalDelta = Math.hypot(dx, dy, dz);
+  if (totalDelta > 0.9) {
+    const scale = 0.9 / totalDelta;
+    dx *= scale;
+    dy *= scale;
+    dz *= scale;
+  }
+
   const knockAngDelta: Vec3 = {
-    x: clamp((knockDirection.z || 0.6) * 0.85 * massFactor * invI, -12, 12),
-    y: clamp(0.45 * massFactor * invI, -8, 8),
-    z: clamp(-(knockDirection.x || 0.6) * 0.85 * massFactor * invI, -12, 12),
+    x: clamp((nDir.z || 0.4) * 2.2, -3.2, 3.2),
+    y: clamp(1.2, -3.2, 3.2),
+    z: clamp(-(nDir.x || 0.4) * 2.2, -3.2, 3.2),
   };
 
   looseBody.recomputeMassPropertiesFromColliders();
   looseBody.setLinvel(
     {
-      x: wTransform.linvel.x + knockLinDelta.x,
-      y: wTransform.linvel.y + knockLinDelta.y,
-      z: wTransform.linvel.z + knockLinDelta.z,
+      x: wTransform.linvel.x + dx,
+      y: wTransform.linvel.y + dy,
+      z: wTransform.linvel.z + dz,
     },
     true,
   );
@@ -1055,7 +1400,7 @@ export function resetEquipmentInPlace(
   rig.lastExternalImpulseDir = { x: 0, y: 1, z: 0 };
   rig.offhandGripActive = initialTwoHanded ?? rig.spec.isTwoHanded;
 
-  const isWeaponized = rig.spec.id !== 'unarmed';
+  const isWeaponized = !isUnarmedPreset(rig.spec.id);
   if (isWeaponized && (rig.disarmed || !rig.attachedToHand || rig.looseBody)) {
     // Destroy loose body & unregister its colliders (zero WASM leaks!)
     for (const col of rig.bladeColliders) {
@@ -1089,10 +1434,11 @@ export function resetEquipmentInPlace(
     rig.disarmed = false;
     rig.weaponTotalMass = built.totalMass;
     rig.weaponComInHand = built.comInBody;
+    rig.weaponComInWeapon = built.comInWeapon;
     rig.weaponEffectiveInertia = built.effectiveInertia;
   }
 
-  if (rig.shieldBody) {
+  if (rig.shieldBody && !rig.shieldAttachedToHand) {
     const handLPos = handL.translation();
     const handLRot = handL.rotation();
     const handLQuat: Quat = {

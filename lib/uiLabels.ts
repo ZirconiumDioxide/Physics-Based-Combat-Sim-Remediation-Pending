@@ -112,7 +112,9 @@ export const WEAPON_UI_LABELS: Record<WeaponPresetId, { label: string; shortLabe
   spear: { label: 'Spear (2H)', shortLabel: 'Spear' },
   sword_buckler: { label: 'Sword & Buckler', shortLabel: 'Sword & Buckler' },
   mace: { label: 'War Mace', shortLabel: 'War Mace' },
-  unarmed: { label: 'Boxing Gloves', shortLabel: 'Gloves' },
+  unarmed: { label: 'Bare-Knuckle (Alias)', shortLabel: 'Bare Fists' },
+  unarmed_bare: { label: 'Bare-Knuckle Fists', shortLabel: 'Bare Fists' },
+  boxing_gloves: { label: 'Boxing Gloves (12 oz)', shortLabel: 'Gloves' },
 };
 
 export const ARENA_UI_LABELS: Record<ArenaId, string> = {
@@ -183,7 +185,7 @@ export const SHOWCASE_PRESETS: readonly ShowcasePreset[] = [
   {
     id: 'david_vs_goliath',
     title: 'David vs. Goliath',
-    subtitle: 'Agile 85 ms Prodigy vs. 230 kg Armored Ogre with Mace',
+    subtitle: 'Agile 165 ms Prodigy vs. 249 kg Armored Ogre with Mace',
     matchFormat: '1v1',
     rulesetId: 'hema_harnischfechten',
     arenaId: 'flat_duel',
@@ -243,8 +245,8 @@ export const SHOWCASE_PRESETS: readonly ShowcasePreset[] = [
     arenaId: 'flat_duel',
     friendlyFire: false,
     allowEscalation: false,
-    redLoadout: 'unarmed',
-    blueLoadout: 'unarmed',
+    redLoadout: 'boxing_gloves',
+    blueLoadout: 'boxing_gloves',
     redMorphology: cloneMorphology(MORPHOLOGY_PRESETS.stocky_brawler.profile),
     blueMorphology: cloneMorphology(MORPHOLOGY_PRESETS.stocky_brawler.profile),
     redConflictLevel: 'combat_sport',
@@ -606,7 +608,7 @@ export const TECHNICAL_TOOLTIPS: Record<
   },
   reaction_delay: {
     title: 'Neural Reaction Delay (ms)',
-    body: 'Human sensory-motor lag before a fighter sees and reacts to an incoming strike (~85 ms elite prodigy, ~170 ms average human, ~240 ms heavy giant).',
+    body: 'Human visual-motor latency before reacting to an incoming strike (160–320 ms human: ~165 ms elite prodigy, ~210 ms average, ~285 ms heavy juggernaut; enable Superhuman Override for <160 ms).',
   },
   bio_economic_roi: {
     title: 'Bio-Economic Net ROI',

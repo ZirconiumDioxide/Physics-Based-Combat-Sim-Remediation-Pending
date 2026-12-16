@@ -50,7 +50,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
         loadout: 'arming_sword',
         morphologyPreset: 'standard_human',
         morphologyOverrides: {
-          reactionDelayMs: 120,
+          reactionDelayMs: 175,
           vo2Max: 53,
         },
         conflictLevel: 'lethal',
@@ -106,7 +106,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
         loadout: 'arming_sword',
         morphologyPreset: 'standard_human',
         morphologyOverrides: {
-          reactionDelayMs: 120,
+          reactionDelayMs: 175,
         },
         conflictLevel: 'lethal',
         allowEscalation: true,
@@ -160,7 +160,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
     title: 'The Armored Giant',
     subtitle: '1v1 · Elevated Ring-Out Platform · Harnischfechten',
     description:
-      'A razor-fast glass prodigy (85 ms reflexes) faces a 230 kg armored ogre on a raised stone dais. Out-tempo his heavy swings or force a ring-out.',
+      'A razor-fast glass prodigy (165 ms reflexes) faces a ~249 kg armored ogre on a raised stone dais. Out-tempo his heavy swings or force a ring-out.',
     matchFormat: '1v1',
     arenaId: 'elevated_ring',
     rulesetId: 'hema_harnischfechten',
@@ -179,7 +179,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
         loadout: 'arming_sword',
         morphologyPreset: 'glass_prodigy',
         morphologyOverrides: {
-          reactionDelayMs: 85,
+          reactionDelayMs: 165,
         },
         conflictLevel: 'lethal',
         allowEscalation: true,
@@ -193,7 +193,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
         loadout: 'mace',
         morphologyPreset: 'ogre',
         morphologyOverrides: {
-          reactionDelayMs: 220,
+          reactionDelayMs: 270,
         },
         conflictLevel: 'no_quarter',
         allowEscalation: true,
@@ -226,7 +226,7 @@ export const ENCOUNTERS: Record<EncounterId, EncounterConfig> = {
         loadout: 'longsword',
         morphologyPreset: 'standard_human',
         morphologyOverrides: {
-          reactionDelayMs: 115,
+          reactionDelayMs: 170,
           vo2Max: 56,
         },
         conflictLevel: 'lethal',
@@ -360,7 +360,7 @@ export function buildEncounterSimConfig(
     physicsHz: plan.physicsProfile === 'visual_high' ? 360 : 240,
     jointStiffnessScale: 1.0,
     disarmThreshold: 22,
-    observationLatencyMs: redSpec.morphology?.reactionDelayMs ?? 150,
+    observationLatencyMs: redSpec.morphology?.reactionDelayMs ?? 210,
     seed: plan.seed,
   };
 }

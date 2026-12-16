@@ -181,7 +181,7 @@ describe('Simulation Stability, Bioenergetics Calibration & RL Collapse Guardrai
     let maxAbsNeckRoll = 0;
     for (let i = 0; i < 480; i++) {
       world.stepPhysicsSubstep();
-      const qTorso = red.parts.torso.rotation();
+      const qTorso = red.parts.chest.rotation();
       const qHead = red.parts.head.rotation();
       const qRel = quatMultiply(quatConjugate(qTorso), qHead);
       // Extract local swing angles via rotated local up vector
@@ -220,7 +220,7 @@ describe('Simulation Stability, Bioenergetics Calibration & RL Collapse Guardrai
 
       const red = world.getFighterRig('red');
       const redWeapon = world.getWeaponRig('red');
-      const torsoHalf = red.partSpecs.torso.halfExtents ?? { x: 0.165, y: 0.21, z: 0.105 };
+      const torsoHalf = red.partSpecs.chest.halfExtents ?? { x: 0.165, y: 0.125, z: 0.105 };
 
       let deepPenetrationSamples = 0;
       let totalSamples = 0;
@@ -233,8 +233,8 @@ describe('Simulation Stability, Bioenergetics Calibration & RL Collapse Guardrai
         if (!wBody) continue;
         const wPos = wBody.translation();
         const wRot = wBody.rotation();
-        const tPos = red.parts.torso.translation();
-        const tRot = red.parts.torso.rotation();
+        const tPos = red.parts.chest.translation();
+        const tRot = red.parts.chest.rotation();
         const tRotInv = quatConjugate(tRot);
 
         // Sample points along the spear shaft from rear butt (-0.58m) to front grip (+0.45m)

@@ -152,15 +152,15 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
     const prodigyHit = world.applyDirectTrauma('red', {
       bodyPart: 'lowerArmR',
       hitType: 'BLUNT',
-      damage: 14,
-      impulse: 12.5,
+      damage: 11,
+      impulse: 9.5,
       isMaceHead: true,
     });
     const juggHit = world.applyDirectTrauma('blue', {
       bodyPart: 'lowerArmR',
       hitType: 'BLUNT',
-      damage: 14,
-      impulse: 12.5,
+      damage: 11,
+      impulse: 9.5,
       isMaceHead: true,
     });
 
@@ -241,9 +241,9 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
     );
     world.setAutoResetOnBoutEnd(false);
 
-    // Two deep unarmored thrusts to torso & head trigger serious arterial bleed
+    // Two deep unarmored thrusts to chest & head trigger serious arterial bleed
     const t1 = world.applyDirectTrauma('red', {
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       hitType: 'THRUST',
       damage: 42,
       impulse: 10,
@@ -349,7 +349,7 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
 
     // Apply severe trauma, then reset() and verify clean physiological state restoration
     world.applyDirectTrauma('blue', {
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       hitType: 'THRUST',
       damage: 45,
       impulse: 22,
@@ -395,7 +395,7 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
       isMaceHead: true,
     });
     const bleed = world.applyDirectTrauma('red', {
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       hitType: 'THRUST',
       damage: 38,
       impulse: 12,

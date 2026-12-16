@@ -366,19 +366,20 @@ export function buildLimbGroup(
   snap: BodyTransformSnapshot,
   palette: MaterialPalette,
   armored: boolean,
-  isUnarmed: boolean,
+  hasBoxingGloves: boolean,
 ): THREE.Group {
   const group = new THREE.Group();
   const fighterId: FighterId = snap.fighterId ?? 'blue';
   const bundle = palette.getFighterMaterials(fighterId, snap.team);
-  const region = bodyPartToRegion(snap.partName ?? 'torso');
+  const part = snap.partName ?? 'chest';
+  const region = bodyPartToRegion(part);
   const teamMat = bundle.cloth[region];
   const darkMat = bundle.dark[region];
   const trimMat = bundle.trim;
   const armorMat = bundle.armor;
   const hasPlate = armored && (snap.armorRating ?? 0) >= 0.7;
 
-  switch (snap.partName) {
+  switch (part) {
     case 'head': {
       // Composite fencing mask / sallet helmet (4 parts)
       const hood = new THREE.Mesh(
@@ -413,59 +414,131 @@ export function buildLimbGroup(
       break;
     }
 
-    case 'torso': {
-      // Composite gambeson cuirass + leather baldric + team tabard + optional plate breastplate
+    case 'chest': {
+      // Upper cuirass + gorget collar + leather baldric strap + tabard + optional plate breastplate
       const core = new THREE.Mesh(
-        new THREE.BoxGeometry(0.32, 0.41, 0.2),
+        new THREE.BoxGeometry(0.33, 0.25, 0.21),
         teamMat,
       );
       group.add(core);
 
       const collar = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.11, 0.145, 0.06, 14),
+        new THREE.CylinderGeometry(0.11, 0.145, 0.055, 14),
         darkMat,
       );
-      collar.position.set(0, 0.21, 0);
+      collar.position.set(0, 0.13, 0.005);
       group.add(collar);
 
       const strap = new THREE.Mesh(
-        new THREE.BoxGeometry(0.335, 0.055, 0.215),
+        new THREE.BoxGeometry(0.345, 0.05, 0.222),
         palette.leather,
       );
-      strap.rotation.z = 0.55;
+      strap.rotation.z = 0.45;
       group.add(strap);
 
       const trimBand = new THREE.Mesh(
-        new THREE.BoxGeometry(0.11, 0.39, 0.212),
+        new THREE.BoxGeometry(0.11, 0.24, 0.218),
         trimMat,
       );
       group.add(trimBand);
 
       if (hasPlate) {
         const breastplate = new THREE.Mesh(
-          new THREE.BoxGeometry(0.355, 0.36, 0.24),
+          new THREE.BoxGeometry(0.35, 0.24, 0.235),
           armorMat,
         );
-        breastplate.position.set(0, 0.02, 0.005);
+        breastplate.position.set(0, 0.005, 0.004);
         group.add(breastplate);
-
-        const pauldronL = new THREE.Mesh(
-          new THREE.SphereGeometry(0.095, 12, 10),
-          armorMat,
-        );
-        pauldronL.position.set(0.19, 0.16, 0);
-        group.add(pauldronL);
-
-        const pauldronR = pauldronL.clone();
-        pauldronR.position.x = -0.19;
-        group.add(pauldronR);
       }
 
       if (snap.halfExtents) {
         group.scale.set(
           snap.halfExtents.x / 0.165,
-          snap.halfExtents.y / 0.21,
+          snap.halfExtents.y / 0.125,
           snap.halfExtents.z / 0.105,
+        );
+      }
+      break;
+    }
+
+    case 'abdomen': {
+      // Lower gambeson waist + leather waist belt + brass buckle + optional plate fauld
+      const core = new THREE.Mesh(
+        new THREE.BoxGeometry(0.29, 0.21, 0.19),
+        teamMat,
+      );
+      group.add(core);
+
+      const belt = new THREE.Mesh(
+        new THREE.BoxGeometry(0.305, 0.048, 0.205),
+        palette.leather,
+      );
+      belt.position.set(0, -0.055, 0);
+      group.add(belt);
+
+      const buckle = new THREE.Mesh(
+        new THREE.BoxGeometry(0.06, 0.056, 0.025),
+        trimMat,
+      );
+      buckle.position.set(0, -0.055, 0.10);
+      group.add(buckle);
+
+      const trimBand = new THREE.Mesh(
+        new THREE.BoxGeometry(0.10, 0.205, 0.198),
+        trimMat,
+      );
+      group.add(trimBand);
+
+      if (hasPlate) {
+        const fauld = new THREE.Mesh(
+          new THREE.BoxGeometry(0.31, 0.18, 0.215),
+          armorMat,
+        );
+        fauld.position.set(0, 0.01, 0.003);
+        group.add(fauld);
+      }
+
+      if (snap.halfExtents) {
+        group.scale.set(
+          snap.halfExtents.x / 0.145,
+          snap.halfExtents.y / 0.105,
+          snap.halfExtents.z / 0.095,
+        );
+      }
+      break;
+    }
+
+    case 'clavicleL':
+    case 'clavicleR': {
+      // Anatomical clavicle + scapula yoke + deltoid cap / plate pauldron moving with clavicle body
+      const sign = part === 'clavicleL' ? 1 : -1;
+      const yoke = new THREE.Mesh(
+        new THREE.BoxGeometry(0.17, 0.082, 0.102),
+        darkMat,
+      );
+      group.add(yoke);
+
+      const deltoidCap = new THREE.Mesh(
+        new THREE.SphereGeometry(0.056, 12, 10),
+        hasPlate ? armorMat : teamMat,
+      );
+      deltoidCap.position.set(sign * 0.075, 0.005, -0.004);
+      group.add(deltoidCap);
+
+      if (hasPlate) {
+        const pauldron = new THREE.Mesh(
+          new THREE.SphereGeometry(0.078, 12, 10),
+          armorMat,
+        );
+        pauldron.position.set(sign * 0.078, 0.018, -0.004);
+        group.add(pauldron);
+      }
+
+      if (snap.halfExtents) {
+        group.scale.set(
+          snap.halfExtents.x / 0.085,
+          snap.halfExtents.y / 0.042,
+          snap.halfExtents.z / 0.052,
         );
       }
       break;
@@ -504,8 +577,8 @@ export function buildLimbGroup(
 
     case 'handL':
     case 'handR': {
-      if (isUnarmed) {
-        // Composite stitched boxing glove (3 parts)
+      if (hasBoxingGloves) {
+        // Composite stitched 12 oz boxing glove (3 parts)
         const gloveMat = bundle.glove;
         const pad = new THREE.Mesh(new THREE.SphereGeometry(0.082, 14, 12), gloveMat);
         pad.scale.set(0.95, 1.08, 1.15);
@@ -529,7 +602,7 @@ export function buildLimbGroup(
         group.add(gauntlet);
         const cuff = new THREE.Mesh(
           new THREE.CylinderGeometry(0.045, 0.04, 0.05, 10),
-          palette.steelDark,
+          armored ? palette.steelDark : darkMat,
         );
         cuff.position.set(0, 0.04, 0);
         group.add(cuff);
@@ -947,40 +1020,48 @@ export function buildDynamicPropGroup(
     const hx = snap.halfExtents?.x ?? 0.85;
     const hy = snap.halfExtents?.y ?? 0.42;
     const hz = snap.halfExtents?.z ?? 0.4;
+    const topHalfY = 0.045;
+    const legHalfY = Math.max(0.05, (hy * 2 - topHalfY * 2) * 0.5);
+    const legX = Math.max(0.08, hx - 0.08);
+    const legZ = Math.max(0.06, hz - 0.07);
+    const legCenterY = -hy + legHalfY;
 
-    // Thick plank tabletop
+    // Thick plank tabletop matching compound top collider
     const top = new THREE.Mesh(
-      new THREE.BoxGeometry(hx * 2, 0.09, hz * 2),
+      new THREE.BoxGeometry(hx * 2, topHalfY * 2, hz * 2),
       palette.woodProp,
     );
-    top.position.y = hy - 0.045;
+    top.position.y = hy - topHalfY;
     group.add(top);
 
-    // Twin heavy trestle legs
-    const legH = hy * 2 - 0.09;
+    // 4 corner legs + iron corner brackets matching the 4 leg compound colliders
     for (const xSign of [-1, 1]) {
-      const leg = new THREE.Mesh(
-        new THREE.BoxGeometry(0.11, legH, hz * 1.65),
-        palette.woodProp,
-      );
-      leg.position.set(xSign * (hx - 0.22), -0.045, 0);
-      group.add(leg);
+      for (const zSign of [-1, 1]) {
+        const leg = new THREE.Mesh(
+          new THREE.BoxGeometry(0.09, legHalfY * 2, 0.09),
+          palette.woodProp,
+        );
+        leg.position.set(xSign * legX, legCenterY, zSign * legZ);
+        group.add(leg);
 
-      const foot = new THREE.Mesh(
-        new THREE.BoxGeometry(0.15, 0.07, hz * 1.9),
-        palette.ironBand,
-      );
-      foot.position.set(xSign * (hx - 0.22), -hy + 0.035, 0);
-      group.add(foot);
+        const foot = new THREE.Mesh(
+          new THREE.BoxGeometry(0.105, 0.05, 0.105),
+          palette.ironBand,
+        );
+        foot.position.set(xSign * legX, -hy + 0.025, zSign * legZ);
+        group.add(foot);
+      }
     }
 
-    // Center stretcher beam
-    const beam = new THREE.Mesh(
-      new THREE.BoxGeometry(hx * 1.5, 0.09, 0.09),
-      palette.leather,
-    );
-    beam.position.set(0, -hy * 0.45, 0);
-    group.add(beam);
+    // Subtle under-top stretcher apron rails
+    for (const zSign of [-1, 1]) {
+      const rail = new THREE.Mesh(
+        new THREE.BoxGeometry(legX * 2, 0.05, 0.035),
+        palette.leather,
+      );
+      rail.position.set(0, hy - topHalfY * 2 - 0.025, zSign * legZ);
+      group.add(rail);
+    }
   } else if (snap.propKind === 'cobblestone') {
     // 3-part sculpted courtyard cobblestone / loose rubble cluster (trippable ankle hazard)
     const hx = snap.halfExtents?.x ?? 0.13;
@@ -1145,6 +1226,51 @@ export function buildArenaGroup(
       step.castShadow = true;
       step.receiveShadow = true;
       group.add(step);
+    } else if (box.kind === 'wall') {
+      // Ashlar stone courtyard perimeter wall + beveled stone coping cap + base plinth
+      const wallGroup = new THREE.Group();
+      wallGroup.position.set(box.position.x, box.position.y, box.position.z);
+
+      const core = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, d),
+        palette.stonePillar,
+      );
+      wallGroup.add(core);
+
+      const plinth = new THREE.Mesh(
+        new THREE.BoxGeometry(w + 0.08, 0.22, d + 0.08),
+        palette.stoneTrim,
+      );
+      plinth.position.y = -box.halfExtents.y + 0.11;
+      wallGroup.add(plinth);
+
+      const coping = new THREE.Mesh(
+        new THREE.BoxGeometry(w + 0.1, 0.14, d + 0.1),
+        palette.stoneTrim,
+      );
+      coping.position.y = box.halfExtents.y + 0.05;
+      wallGroup.add(coping);
+
+      enableShadows(wallGroup, true, true);
+      group.add(wallGroup);
+    }
+  }
+
+  // Highlight open escape doorways with crisp stone threshold pavers
+  if (arena.escapeExits) {
+    const thresholdMat = new THREE.MeshStandardMaterial({
+      color: 0xc89d4c,
+      roughness: 0.55,
+      metalness: 0.25,
+    });
+    for (const exit of arena.escapeExits) {
+      const sill = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.025, exit.width),
+        thresholdMat,
+      );
+      sill.position.set(exit.position.x - 0.1, arena.floorY + 0.014, exit.position.z);
+      sill.receiveShadow = true;
+      group.add(sill);
     }
   }
 

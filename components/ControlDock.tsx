@@ -17,11 +17,12 @@ import {
   CONFLICT_PROFILE_LIST,
   type ConflictLevelSelection,
 } from '../src/sim/bioEconomics';
-import { WEAPON_LIST } from '../src/sim/equipment';
+import { isUnarmedPreset, WEAPON_LIST } from '../src/sim/equipment';
 import {
+  clampMorphology,
   cloneMorphology,
   computeMorphologyMetrics,
-  MORPHOLOGY_BOUNDS,
+  getMorphologyBounds,
   MORPHOLOGY_PRESET_LIST,
   MORPHOLOGY_PRESETS,
   type MorphologyPresetId,
@@ -144,15 +145,28 @@ export function ControlDock({
   const activeMorph =
     morphEditSide === 'red' ? state.redMorphology : state.blueMorphology;
   const activeMorphMetrics = morphEditSide === 'red' ? redMetrics : blueMetrics;
+  const activeBounds = getMorphologyBounds(activeMorph.superhumanOverride);
   const updateActiveMorphField = (
     key: keyof Omit<MorphologyProfile, 'presetId'>,
     val: number,
   ) => {
-    const next: MorphologyProfile = {
+    const next = clampMorphology({
       ...activeMorph,
       presetId: undefined,
       [key]: val,
-    };
+    });
+    if (morphEditSide === 'red') {
+      onChangeRedMorphology(next);
+    } else {
+      onChangeBlueMorphology(next);
+    }
+  };
+  const toggleSuperhumanOverride = (enabled: boolean) => {
+    const next = clampMorphology({
+      ...activeMorph,
+      presetId: undefined,
+      superhumanOverride: enabled,
+    });
     if (morphEditSide === 'red') {
       onChangeRedMorphology(next);
     } else {
@@ -338,12 +352,23 @@ export function ControlDock({
                     </label>
                     <select
                       id="select-red-loadout"
-                      value={isUnarmedForced ? 'unarmed' : state.redLoadout}
-                      disabled={isUnarmedForced}
+                      value={
+                        isUnarmedForced
+                          ? isUnarmedPreset(state.redLoadout)
+                            ? state.redLoadout === 'unarmed'
+                              ? 'unarmed_bare'
+                              : state.redLoadout
+                            : 'boxing_gloves'
+                          : state.redLoadout
+                      }
                       onChange={(e) => onChangeRedLoadout(e.target.value as WeaponPresetId)}
-                      className="h-9 w-full min-w-0 rounded border border-white/12 bg-[#1f2530] px-2.5 text-xs text-slate-100 disabled:opacity-50 focus:border-amber-500 focus:outline-none"
+                      className="h-9 w-full min-w-0 rounded border border-white/12 bg-[#1f2530] px-2.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
                     >
-                      {WEAPON_LIST.map((w) => (
+                      {WEAPON_LIST.filter(
+                        (w) =>
+                          w.id !== 'unarmed' &&
+                          (!isUnarmedForced || isUnarmedPreset(w.id)),
+                      ).map((w) => (
                         <option key={w.id} value={w.id}>
                           {w.label}
                         </option>
@@ -360,12 +385,23 @@ export function ControlDock({
                     </label>
                     <select
                       id="select-blue-loadout"
-                      value={isUnarmedForced ? 'unarmed' : state.blueLoadout}
-                      disabled={isUnarmedForced}
+                      value={
+                        isUnarmedForced
+                          ? isUnarmedPreset(state.blueLoadout)
+                            ? state.blueLoadout === 'unarmed'
+                              ? 'unarmed_bare'
+                              : state.blueLoadout
+                            : 'boxing_gloves'
+                          : state.blueLoadout
+                      }
                       onChange={(e) => onChangeBlueLoadout(e.target.value as WeaponPresetId)}
-                      className="h-9 w-full min-w-0 rounded border border-white/12 bg-[#1f2530] px-2.5 text-xs text-slate-100 disabled:opacity-50 focus:border-amber-500 focus:outline-none"
+                      className="h-9 w-full min-w-0 rounded border border-white/12 bg-[#1f2530] px-2.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
                     >
-                      {WEAPON_LIST.map((w) => (
+                      {WEAPON_LIST.filter(
+                        (w) =>
+                          w.id !== 'unarmed' &&
+                          (!isUnarmedForced || isUnarmedPreset(w.id)),
+                      ).map((w) => (
                         <option key={w.id} value={w.id}>
                           {w.label}
                         </option>
@@ -596,6 +632,34 @@ export function ControlDock({
                       </div>
                     </div>
 
+                    <div className="flex items-center justify-between gap-2 rounded border border-white/10 bg-[#171c25] px-2.5 py-1.5">
+                      <label htmlFor="toggle-superhuman-override-dock" className="flex flex-col cursor-pointer">
+                        <span className="text-[11px] font-medium text-slate-200">
+                          Superhuman / Non-Human Override
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          {activeMorph.superhumanOverride
+                            ? 'Superhuman bounds unlocked (40–320 ms, 3× strength)'
+                            : 'Grounded human bounds (160–320 ms visual latency)'}
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        {activeMorph.superhumanOverride && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-amber-300">
+                            Superhuman bounds unlocked
+                          </span>
+                        )}
+                        <input
+                          id="toggle-superhuman-override-dock"
+                          data-testid="toggle-superhuman-override"
+                          type="checkbox"
+                          checked={Boolean(activeMorph.superhumanOverride)}
+                          onChange={(e) => toggleSuperhumanOverride(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-amber-500 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-4">
                       <div className="flex flex-col gap-0.5">
                         <div className="flex justify-between text-[10px]">
@@ -608,8 +672,8 @@ export function ControlDock({
                           id="morph-height"
                           data-testid="slider-morph-height"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.heightScale.min}
-                          max={MORPHOLOGY_BOUNDS.heightScale.max}
+                          min={activeBounds.heightScale.min}
+                          max={activeBounds.heightScale.max}
                           step={0.02}
                           value={activeMorph.heightScale}
                           onChange={(e) => updateActiveMorphField('heightScale', parseFloat(e.target.value))}
@@ -628,8 +692,8 @@ export function ControlDock({
                           id="morph-arms"
                           data-testid="slider-morph-arms"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.armLengthScale.min}
-                          max={MORPHOLOGY_BOUNDS.armLengthScale.max}
+                          min={activeBounds.armLengthScale.min}
+                          max={activeBounds.armLengthScale.max}
                           step={0.02}
                           value={activeMorph.armLengthScale}
                           onChange={(e) => updateActiveMorphField('armLengthScale', parseFloat(e.target.value))}
@@ -647,8 +711,8 @@ export function ControlDock({
                         <input
                           id="morph-legs"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.legLengthScale.min}
-                          max={MORPHOLOGY_BOUNDS.legLengthScale.max}
+                          min={activeBounds.legLengthScale.min}
+                          max={activeBounds.legLengthScale.max}
                           step={0.02}
                           value={activeMorph.legLengthScale}
                           onChange={(e) => updateActiveMorphField('legLengthScale', parseFloat(e.target.value))}
@@ -667,8 +731,8 @@ export function ControlDock({
                           id="morph-bulk"
                           data-testid="slider-morph-bulk"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.torsoBulk.min}
-                          max={MORPHOLOGY_BOUNDS.torsoBulk.max}
+                          min={activeBounds.torsoBulk.min}
+                          max={activeBounds.torsoBulk.max}
                           step={0.02}
                           value={activeMorph.torsoBulk}
                           onChange={(e) => updateActiveMorphField('torsoBulk', parseFloat(e.target.value))}
@@ -686,8 +750,8 @@ export function ControlDock({
                         <input
                           id="morph-strength"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.muscleStrengthScale.min}
-                          max={MORPHOLOGY_BOUNDS.muscleStrengthScale.max}
+                          min={activeBounds.muscleStrengthScale.min}
+                          max={activeBounds.muscleStrengthScale.max}
                           step={0.05}
                           value={activeMorph.muscleStrengthScale}
                           onChange={(e) => updateActiveMorphField('muscleStrengthScale', parseFloat(e.target.value))}
@@ -705,8 +769,8 @@ export function ControlDock({
                         <input
                           id="morph-stiffness"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.jointStiffnessScale.min}
-                          max={MORPHOLOGY_BOUNDS.jointStiffnessScale.max}
+                          min={activeBounds.jointStiffnessScale.min}
+                          max={activeBounds.jointStiffnessScale.max}
                           step={0.05}
                           value={activeMorph.jointStiffnessScale}
                           onChange={(e) => updateActiveMorphField('jointStiffnessScale', parseFloat(e.target.value))}
@@ -724,8 +788,8 @@ export function ControlDock({
                         <input
                           id="morph-fragility"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.boneFragility.min}
-                          max={MORPHOLOGY_BOUNDS.boneFragility.max}
+                          min={activeBounds.boneFragility.min}
+                          max={activeBounds.boneFragility.max}
                           step={0.05}
                           value={activeMorph.boneFragility}
                           onChange={(e) => updateActiveMorphField('boneFragility', parseFloat(e.target.value))}
@@ -744,8 +808,8 @@ export function ControlDock({
                           id="morph-delay"
                           data-testid="slider-morph-delay"
                           type="range"
-                          min={MORPHOLOGY_BOUNDS.reactionDelayMs.min}
-                          max={MORPHOLOGY_BOUNDS.reactionDelayMs.max}
+                          min={activeBounds.reactionDelayMs.min}
+                          max={activeBounds.reactionDelayMs.max}
                           step={5}
                           value={activeMorph.reactionDelayMs}
                           onChange={(e) => updateActiveMorphField('reactionDelayMs', parseFloat(e.target.value))}

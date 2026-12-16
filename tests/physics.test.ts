@@ -135,15 +135,15 @@ describe('Aegis Headless 240Hz Physics Combat Core', () => {
     const identityQuat = { x: 0, y: 0, z: 0, w: 1 };
 
     // Blade local axes: +Y = length, +Z = true edge normal, +X = flat side
-    // 1. Edge-aligned cut at 11.0 m/s along +Z
+    // 1. Edge-aligned cut at 11.0 m/s along +Z (outward contactNormal = -Z)
     const cutResult = evaluateCombatHit({
       weaponRotation: identityQuat,
       weaponVelocityAtContact: { x: 0, y: 0, z: 11.0 },
       targetVelocityAtContact: { x: 0, y: 0, z: 0 },
-      contactNormal: { x: 0, y: 0, z: 1 },
+      contactNormal: { x: 0, y: 0, z: -1 },
       contactImpulse: 9.5,
       isBladed: true,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.15,
       armorRating: 0,
       ruleset,
@@ -154,15 +154,15 @@ describe('Aegis Headless 240Hz Physics Combat Core', () => {
     expect(cutResult.damage).toBeGreaterThan(45);
     expect(cutResult.isScoringHit).toBe(true);
 
-    // 2. Identical-speed 11.0 m/s flat slap along +X (perpendicular to +Z true edge)
+    // 2. Identical-speed 11.0 m/s flat strike along +X: inflicts real blunt impact (strictly less than edge cut), 0 cut/bleed, non-scoring
     const flatSlapResult = evaluateCombatHit({
       weaponRotation: identityQuat,
       weaponVelocityAtContact: { x: 11.0, y: 0, z: 0 },
       targetVelocityAtContact: { x: 0, y: 0, z: 0 },
-      contactNormal: { x: 1, y: 0, z: 0 },
+      contactNormal: { x: -1, y: 0, z: 0 },
       contactImpulse: 9.5,
       isBladed: true,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.15,
       armorRating: 0,
       ruleset,
@@ -170,18 +170,19 @@ describe('Aegis Headless 240Hz Physics Combat Core', () => {
 
     expect(flatSlapResult.hitType).toBe('FLAT_SLAP');
     expect(Math.abs(flatSlapResult.edgeAlignment)).toBeLessThan(0.05);
-    expect(flatSlapResult.damage).toBe(0);
+    expect(flatSlapResult.damage).toBeGreaterThan(0);
+    expect(flatSlapResult.damage).toBeLessThan(cutResult.damage * 0.65);
     expect(flatSlapResult.isScoringHit).toBe(false);
 
-    // 3. Axial thrust along +Y blade length
+    // 3. Axial thrust along +Y blade length (outward contactNormal = -Y)
     const thrustResult = evaluateCombatHit({
       weaponRotation: identityQuat,
       weaponVelocityAtContact: { x: 0, y: 8.5, z: 0 },
       targetVelocityAtContact: { x: 0, y: 0, z: 0 },
-      contactNormal: { x: 0, y: 1, z: 0 },
+      contactNormal: { x: 0, y: -1, z: 0 },
       contactImpulse: 8.0,
       isBladed: true,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.15,
       armorRating: 0,
       ruleset,
@@ -196,12 +197,13 @@ describe('Aegis Headless 240Hz Physics Combat Core', () => {
       weaponRotation: identityQuat,
       weaponVelocityAtContact: { x: 0, y: 0, z: 11.0 },
       targetVelocityAtContact: { x: 0, y: 0, z: 0 },
-      contactNormal: { x: 0, y: 0, z: 1 },
+      contactNormal: { x: 0, y: 0, z: -1 },
       contactImpulse: 8.0,
       isBladed: true,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.15,
-      armorRating: armoredRules.armorMap.torso ?? 0.95,
+      armorRating: armoredRules.armorMap.chest ?? 0.91,
+      armorMaterial: armoredRules.armorMaterialMap?.chest,
       ruleset: armoredRules,
     });
     expect(plateDeflect.hitType).toBe('ARMOR_DEFLECT');
@@ -211,12 +213,13 @@ describe('Aegis Headless 240Hz Physics Combat Core', () => {
       weaponRotation: identityQuat,
       weaponVelocityAtContact: { x: 0, y: 8.5, z: 0 },
       targetVelocityAtContact: { x: 0, y: 0, z: 0 },
-      contactNormal: { x: 0, y: 1, z: 0 },
+      contactNormal: { x: 0, y: -1, z: 0 },
       contactImpulse: 8.0,
       isBladed: true,
       bodyPart: 'pelvis',
       partDamageMultiplier: 0.9,
-      armorRating: armoredRules.armorMap.pelvis ?? 0.25,
+      armorRating: armoredRules.armorMap.pelvis ?? 0.43,
+      armorMaterial: armoredRules.armorMaterialMap?.pelvis,
       ruleset: armoredRules,
     });
     expect(gapThrust.hitType).toBe('THRUST');

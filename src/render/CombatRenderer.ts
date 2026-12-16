@@ -554,12 +554,13 @@ export class CombatRenderer {
       if (!meshGroup) {
         if (bodySnap.kind === 'limb') {
           const owner = bodySnap.fighterId ? fighterById.get(bodySnap.fighterId) : undefined;
-          const isUnarmed = (owner?.weaponPreset ?? snapshot.blue.weaponPreset) === 'unarmed';
+          const preset = owner?.weaponPreset ?? snapshot.blue.weaponPreset;
+          const hasBoxingGloves = preset === 'boxing_gloves';
           meshGroup = buildLimbGroup(
             bodySnap,
             this.palette,
             snapshot.armoredVisuals,
-            isUnarmed,
+            hasBoxingGloves,
           );
         } else if (bodySnap.kind === 'weapon_blade') {
           meshGroup =

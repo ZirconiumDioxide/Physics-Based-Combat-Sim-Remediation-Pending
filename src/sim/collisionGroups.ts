@@ -137,8 +137,8 @@ export function getFighterBodyCollisionGroups(
   const isUpperCore = partName !== undefined && UPPER_CORE_PARTS.has(partName);
   const isShin = partName === 'shinL' || partName === 'shinR';
 
-  // Core (pelvis, torso, head, legs) collides with own held weapon blade/spear-shaft (when enabled),
-  // torso & head collide with own distal forearms/hands, shinL <-> shinR collide via GROUP_SHIN,
+  // Core (pelvis, abdomen, chest, clavicles, head, legs) collides with own held weapon blade/spear-shaft (when enabled),
+  // head collides with own distal forearms/hands, shinL <-> shinR collide via GROUP_SHIN,
   // and all parts collide with ALL other fighters, arena, props, and loose disarmed weapons.
   const membership = getSlotCoreGroup(slot) | (isShin ? GROUP_SHIN : 0);
   const filter =
@@ -154,7 +154,7 @@ export function getFighterBodyCollisionGroups(
 
 /**
  * Weapon collision groups.
- * - Held primary blades (`collideWithOwnCore = true`) collide with own CORE (torso/head/pelvis/legs)
+ * - Held primary blades (`collideWithOwnCore = true`) collide with own CORE (chest/abdomen/clavicles/head/pelvis/legs)
  *   to block blade-through-own-torso clipping while ignoring own ARM.
  * - Hilts, crossguards, shields, and boxing gloves ignore own CORE so close guards never jam.
  * - Disarmed loose weapons move to GROUP_DISARMED_WEAPON and collide with ALL fighters & arena/props

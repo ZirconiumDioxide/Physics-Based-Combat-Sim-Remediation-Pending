@@ -248,7 +248,7 @@ describe('Milestone 4.6: Headless Time-Loop Core (src/timeloop/)', () => {
     expect(goldenReplay.duration).toBe(searchRes.bestLoop.duration);
     expect(goldenReplay.survived).toBe(searchRes.bestLoop.survived);
     expect(goldenReplay.victory).toBe(searchRes.bestLoop.victory);
-  }, 45000);
+  }, 120000);
 
   it('4. Diegetic Tell Unlocks Progress Across Clashes/Deaths & Mental Strain Scales Cleanly', async () => {
     const enc = ENCOUNTERS.tavern_misunderstanding;

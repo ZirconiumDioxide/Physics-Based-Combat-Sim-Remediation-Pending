@@ -16,7 +16,7 @@ import {
   getWeaponSpec,
   getWeaponWorldTransform,
 } from '../src/sim/equipment';
-import { HUMANOID_PARTS } from '../src/sim/humanoid';
+import { HUMANOID_PARTS, poseArmChainFK } from '../src/sim/humanoid';
 import {
   addVec3,
   crossVec3,
@@ -129,11 +129,11 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
       expect(wRig.attachedToHand).toBe(true);
       expect(wRig.disarmed).toBe(false);
 
-      // Compute expected world blade axis from current torso orientation + target arm joint chain + gripQuat
+      // Compute expected world blade axis from current clavicleR orientation + target arm joint chain + gripQuat
       const computeTargetBladeAxis = () => {
-        const qTorso = fRig.parts.torso.rotation();
+        const qClav = fRig.parts.clavicleR.rotation();
         const qSh = quatMultiply(
-          qTorso,
+          qClav,
           quatFromEulerXYZ(targetShoulder.x, targetShoulder.y, targetShoulder.z),
         );
         const qEl = quatMultiply(qSh, quatFromEulerXYZ(targetElbow, 0, 0));
@@ -193,7 +193,7 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
                 wristR: { eulerXYZ: { x: -0.25, y: 0, z: 0.15 }, stiffness: 150, damping: 12 },
               }
             : {
-                shoulderR: { eulerXYZ: { x: -0.55, y: 0.55, z: 0.25 }, stiffness: 320, damping: 16 },
+                shoulderR: { eulerXYZ: { x: -0.45, y: 0.35, z: 0.1 }, stiffness: 320, damping: 16 },
                 elbowR: { eulerXYZ: { x: -0.25, y: 0, z: 0 }, stiffness: 240, damping: 14 },
                 wristR: { eulerXYZ: { x: 0.45, y: 0, z: 0.05 }, stiffness: 170, damping: 12 },
               };
@@ -228,8 +228,8 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
         red: zornhauController,
         blue: makeStaticGuardController({
           // Lower Blue's arms out of the way so Zornhau lands directly on Blue's torso
-          shoulderR: { x: -0.2, y: -0.65, z: -0.55 },
-          elbowR: -0.4,
+          shoulderR: { x: 0.1, y: -0.55, z: -0.55 },
+          elbowR: -0.35,
         }),
       },
     );
@@ -237,6 +237,7 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
     // Position fighters in tight striking measure (1.28 m apart) regardless of weapon-scaled spawn distance
     const redRig = world.getFighterRig('red');
     const blueRig = world.getFighterRig('blue');
+    poseArmChainFK(blueRig, 'right', quatFromEulerXYZ(0.1, -0.55, -0.55), -0.35, { x: 0.1, y: 0, z: 0 });
     const redDx = -0.64 - redRig.parts.pelvis.translation().x;
     const blueDx = 0.64 - blueRig.parts.pelvis.translation().x;
     for (const part of HUMANOID_PARTS) {
@@ -275,7 +276,7 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
       // while aligned at Blue's torso vertical band & lateral band
       const wTrans = getWeaponWorldTransform(redWeapon);
       if (wTrans) {
-        const torsoPos = blueRig.parts.torso.translation();
+        const torsoPos = blueRig.parts.chest.translation();
         const midPos = addVec3(
           wTrans.position,
           rotateVec3ByQuat({ x: 0, y: bladeMidY, z: 0 }, wTrans.rotation),
@@ -600,14 +601,18 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
       expect(avgDist).toBeLessThan(0.08);
       expect(maxDist).toBeLessThan(0.12);
 
-      // Confirm a 1.1x single-hand impulse does NOT disarm a 2H-gripped weapon, while >1.9x DOES
+      // Confirm a 1.1x single-hand impulse does NOT disarm a healthy 2H-gripped weapon, while >1.9x DOES
       redWeapon.accumulatedStress = 0;
+      redRig.physiology.regions.armR.integrity = 1;
+      redRig.physiology.regions.armR.fractured = false;
+      redRig.physiology.regions.armL.integrity = 1;
+      redRig.physiology.regions.armL.fractured = false;
       expect(redWeapon.offhandGripActive).toBe(true);
       const midHitDisarm = world.injectWeaponExternalImpulse('red', 15.5, { x: 0.6, y: 0.8, z: 0.2 });
       expect(midHitDisarm).toBe(false);
       expect(redWeapon.disarmed).toBe(false);
 
-      const heavyHitDisarm = world.injectWeaponExternalImpulse('red', 14.0, {
+      const heavyHitDisarm = world.injectWeaponExternalImpulse('red', 28.5, {
         x: 0.6,
         y: 0.8,
         z: 0.2,
@@ -694,8 +699,8 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
     const checkBucklerFacing = (side: 'red' | 'blue') => {
       const opp: 'red' | 'blue' = side === 'red' ? 'blue' : 'red';
       const wRig = world.getWeaponRig(side);
-      const selfTorso = world.getFighterRig(side).parts.torso.translation();
-      const oppTorso = world.getFighterRig(opp).parts.torso.translation();
+      const selfTorso = world.getFighterRig(side).parts.chest.translation();
+      const oppTorso = world.getFighterRig(opp).parts.chest.translation();
       const normal = getBucklerWorldNormal(wRig);
       expect(normal).not.toBeNull();
       const dirToOpp = normalizeVec3({

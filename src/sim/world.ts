@@ -2,6 +2,7 @@
 // blade binds, edge-alignment damage, physical disarms, afterblow/double-hit rulesets.
 
 import RAPIER from '@dimforge/rapier3d-compat';
+import { armorMaterialToScalar } from './armor';
 import {
   computeDynamicSpawnDistance,
   computeMultiFighterSpawns,
@@ -30,19 +31,26 @@ import {
 import { ManualTestRigController, ScriptedFighterController } from './controllers';
 import { evaluateCombatHit, evaluateHitPhysiologicalTrauma } from './damage';
 import {
-  accumulateWeaponContactImpulse,
   applyTwoHandedOffhandGrip,
   attachEquipmentToFighter,
-  checkDisarm,
+  closestPointsBetweenSegments,
   decayWeaponStress,
+  detectSweptBladeSegmentHit,
+  DISARM_REF_LEVER_ARM_M,
   type EquippedWeaponRig,
+  evaluateLeverTorqueDisarm,
+  getShieldWorldTransform,
+  getWeaponBladeSegmentWorld,
   getWeaponOffhandGripWorldPos,
   getWeaponSpec,
   getWeaponWorldTransform,
   isForcedWeakOneHanded,
+  isPaddedGlovePreset,
+  isUnarmedPreset,
   resetEquipmentInPlace,
   shouldUseTwoHands,
   triggerPhysicalDisarm,
+  type WeaponBladeSegment,
 } from './equipment';
 import {
   applyHumanoidPDControl,
@@ -63,12 +71,14 @@ import {
   lenVec3,
   normalizeVec3,
   quatFromEulerXYZ,
+  rotateVec3ByQuat,
   subVec3,
 } from './math';
 import { cloneMorphology } from './morphology';
 import { ObservationBuilder } from './observations';
 import {
   addStressSpike,
+  bodyPartToRegion,
   computeEffectiveReactionDelayMs,
   computeHeadShockFromImpact,
   isPhysiologicallyIncapacitated,
@@ -139,6 +149,7 @@ interface DynamicPropRuntime {
   spec: ArenaDynamicProp;
   body: RAPIER.RigidBody;
   collider: RAPIER.Collider;
+  colliders: RAPIER.Collider[];
 }
 
 export class CombatWorld {
@@ -188,6 +199,17 @@ export class CombatWorld {
   private hitCooldowns = new Map<string, number>();
   // Pre-step head velocities snapshotted before Rapier resolves floor/pillar bounce impulses
   private preStepHeadVel: Record<string, Vec3> = {};
+  // Pre-step blade segments snapshotted for deterministic swept-segment anti-tunneling
+  private prevWeaponSegments: Partial<Record<FighterId, WeaponBladeSegment>> = {};
+  // Pre-step weapon, hand & body-part kinematics snapshotted before Rapier resolves contact bounces
+  private preStepWeaponKin: Record<string, { pos: Vec3; linvel: Vec3; angvel: Vec3 }> = {};
+  private preStepHandKin: Record<
+    string,
+    {
+      handR: { pos: Vec3; linvel: Vec3; angvel: Vec3 };
+      handL: { pos: Vec3; linvel: Vec3; angvel: Vec3 };
+    }
+  > = {};
 
   // Bout state & team scoring (red vs blue teams)
   private scores: Record<TeamId, number> = { red: 0, blue: 0 };
@@ -534,6 +556,9 @@ export class CombatWorld {
     this.hitCooldowns.clear();
     this.ringedOutFighters.clear();
     this.preStepHeadVel = {};
+    this.prevWeaponSegments = {};
+    this.preStepWeaponKin = {};
+    this.preStepHandKin = {};
     for (const id of this.fighterOrder) {
       this.shieldBlockUntil[id] = -1;
     }
@@ -662,12 +687,14 @@ export class CombatWorld {
     }
 
     // Flush stale Rapier narrow-phase contact manifolds & island warm-start caches from the previous round
-    // using a zero-dt step with bodies disabled, preserving zero-WASM-leak in-place reset determinism.
+    // using a zero-dt step with bodies disabled, then step once enabled (dt = 0) so freshly re-attached
+    // weapon colliders retain exact collider-derived mass & inertia before substep 0 runs.
     const savedTimestep = this.world.timestep;
     this.world.timestep = 0;
     this.world.forEachRigidBody((body) => body.setEnabled(false));
     this.world.step();
     this.world.forEachRigidBody((body) => body.setEnabled(true));
+    this.world.step();
     this.world.timestep = savedTimestep;
     this.eventQueue.clear();
   }
@@ -807,12 +834,16 @@ export class CombatWorld {
   }
 
   private getEffectiveLoadout(id: FighterId): WeaponPresetId {
-    if (this.ruleset.forceUnarmed) return 'unarmed';
     const spec = this.roster.find((f) => f.id === id);
-    if (spec) return spec.loadout;
-    return id === 'red' || String(id).startsWith('red')
-      ? this.config.redLoadout
-      : this.config.blueLoadout;
+    const requested: WeaponPresetId =
+      spec?.loadout ??
+      (id === 'red' || String(id).startsWith('red')
+        ? this.config.redLoadout
+        : this.config.blueLoadout);
+    if (this.ruleset.forceUnarmed) {
+      return isUnarmedPreset(requested) ? requested : this.ruleset.defaultLoadout;
+    }
+    return requested;
   }
 
   /**
@@ -825,20 +856,19 @@ export class CombatWorld {
     useTwoHands = true,
   ): void {
     if (preset === 'spear' && useTwoHands) {
-      // Outside-flank two-handed spear guard: rear hand pulled back at right rib height with
-      // slight upward-inward tip angle so rear haft sweeps clear outside right flank while
-      // offhand grip (+0.45m) sits well inside handL's IK reach (~0.46m from shoulderL, f0Dist < 0.02m).
+      // Outside-flank two-handed spear guard: rear hand held clear outside right ribs while
+      // +0.65 m offhand grip stays comfortably inside handL's IK reach on Frame 0.
       const excessBulk = Math.max(0, rig.morphology.torsoBulk - 1.0);
       poseArmChainFK(
         rig,
         'right',
         quatFromEulerXYZ(
-          0.88 - 0.22 * excessBulk,
-          0.18 - 0.18 * excessBulk,
-          -0.26 - 0.18 * excessBulk,
+          0.35 - 0.14 * excessBulk,
+          0.34 - 0.14 * excessBulk,
+          -0.18 - 0.14 * excessBulk,
         ),
-        -2.08 + 0.16 * excessBulk,
-        { x: 0.36, y: 0.16 - 0.16 * excessBulk, z: 0 },
+        -1.78 + 0.12 * excessBulk,
+        { x: 0.20, y: 0.26 - 0.12 * excessBulk, z: 0 },
       );
     } else if (preset === 'longsword' && useTwoHands) {
       // Centered chest-height Pflug guard so lower grip/pommel sits cleanly in left-arm IK sweet spot (distL ~ 0.471m)
@@ -904,6 +934,10 @@ export class CombatWorld {
     this.dynamicProps = [];
     this.staticFloorColliders = [];
     this.shieldBlockUntil = {};
+    this.preStepHeadVel = {};
+    this.prevWeaponSegments = {};
+    this.preStepWeaponKin = {};
+    this.preStepHandKin = {};
     this.ringedOutFighters.clear();
     for (const id of this.fighterOrder) {
       this.shieldBlockUntil[id] = -1;
@@ -946,7 +980,7 @@ export class CombatWorld {
     }
     this.eventQueue = new this.rapier.EventQueue(true);
 
-    // 1. Build static arena geometry
+    // 1. Build static arena geometry (floors, platforms, pillars, enclosing walls)
     const arenaGroups = getArenaCollisionGroups();
     for (const box of this.arena.staticBoxes) {
       const bodyDesc = this.rapier.RigidBodyDesc.fixed().setTranslation(
@@ -975,39 +1009,88 @@ export class CombatWorld {
       }
     }
 
-    // 2. Build dynamic interactive props (crates, barrels, tables, trippable cobblestones)
+    // 2. Build dynamic interactive props (crates, barrels, 5-collider compound 4-legged tables, cobblestones)
     const propGroups = getPropCollisionGroups();
+    const propActiveEvents =
+      this.rapier.ActiveEvents.COLLISION_EVENTS |
+      this.rapier.ActiveEvents.CONTACT_FORCE_EVENTS;
     for (const prop of this.arena.dynamicProps) {
       const bodyDesc = this.rapier.RigidBodyDesc.dynamic()
         .setTranslation(prop.position.x, prop.position.y, prop.position.z)
         .setLinearDamping(prop.isTrippable ? 0.45 : 0.25)
         .setAngularDamping(prop.isTrippable ? 0.55 : 0.35);
       const body = this.world.createRigidBody(bodyDesc);
-      const colDesc =
-        prop.kind === 'barrel' && prop.radius && prop.halfHeight
-          ? this.rapier.ColliderDesc.cylinder(prop.halfHeight, prop.radius)
-          : this.rapier.ColliderDesc.cuboid(
-              prop.halfExtents.x,
-              prop.halfExtents.y,
-              prop.halfExtents.z,
-            );
-      colDesc
-        .setMass(prop.mass)
-        .setFriction(prop.friction)
-        .setRestitution(prop.restitution)
-        .setCollisionGroups(propGroups)
-        .setActiveEvents(
-          this.rapier.ActiveEvents.COLLISION_EVENTS |
-            this.rapier.ActiveEvents.CONTACT_FORCE_EVENTS,
-        )
-        .setContactForceEventThreshold(prop.isTrippable ? 0.25 : 0.5);
-      const collider = this.world.createCollider(colDesc, body);
-      this.colliderRegistry.set(collider.handle, {
-        kind: 'prop',
-        propId: prop.id,
-        isTrippable: prop.isTrippable,
+      const colliders: RAPIER.Collider[] = [];
+
+      if (prop.kind === 'table') {
+        // 5 compound cuboids on ONE dynamic RigidBody: 1 tabletop slab + 4 corner legs
+        const hx = prop.halfExtents.x;
+        const hy = prop.halfExtents.y;
+        const hz = prop.halfExtents.z;
+        const topHalfY = 0.045;
+        const legHalfXZ = 0.045;
+        const legHalfY = Math.max(0.05, (hy * 2 - topHalfY * 2) * 0.5);
+        const legX = Math.max(0.08, hx - 0.08);
+        const legZ = Math.max(0.06, hz - 0.07);
+        const topCenterY = hy - topHalfY;
+        const legCenterY = -hy + legHalfY;
+
+        const parts: Array<{ pos: Vec3; hx: number; hy: number; hz: number; mass: number }> = [
+          { pos: { x: 0, y: topCenterY, z: 0 }, hx, hy: topHalfY, hz, mass: prop.mass * 0.68 },
+          { pos: { x: -legX, y: legCenterY, z: -legZ }, hx: legHalfXZ, hy: legHalfY, hz: legHalfXZ, mass: prop.mass * 0.08 },
+          { pos: { x: legX, y: legCenterY, z: -legZ }, hx: legHalfXZ, hy: legHalfY, hz: legHalfXZ, mass: prop.mass * 0.08 },
+          { pos: { x: -legX, y: legCenterY, z: legZ }, hx: legHalfXZ, hy: legHalfY, hz: legHalfXZ, mass: prop.mass * 0.08 },
+          { pos: { x: legX, y: legCenterY, z: legZ }, hx: legHalfXZ, hy: legHalfY, hz: legHalfXZ, mass: prop.mass * 0.08 },
+        ];
+        for (const p of parts) {
+          const cDesc = this.rapier.ColliderDesc.cuboid(p.hx, p.hy, p.hz)
+            .setTranslation(p.pos.x, p.pos.y, p.pos.z)
+            .setMass(p.mass)
+            .setFriction(prop.friction)
+            .setRestitution(prop.restitution)
+            .setCollisionGroups(propGroups)
+            .setActiveEvents(propActiveEvents)
+            .setContactForceEventThreshold(0.5);
+          const col = this.world.createCollider(cDesc, body);
+          this.colliderRegistry.set(col.handle, {
+            kind: 'prop',
+            propId: prop.id,
+            isTrippable: prop.isTrippable,
+          });
+          colliders.push(col);
+        }
+        body.recomputeMassPropertiesFromColliders();
+      } else {
+        const colDesc =
+          prop.kind === 'barrel' && prop.radius && prop.halfHeight
+            ? this.rapier.ColliderDesc.cylinder(prop.halfHeight, prop.radius)
+            : this.rapier.ColliderDesc.cuboid(
+                prop.halfExtents.x,
+                prop.halfExtents.y,
+                prop.halfExtents.z,
+              );
+        colDesc
+          .setMass(prop.mass)
+          .setFriction(prop.friction)
+          .setRestitution(prop.restitution)
+          .setCollisionGroups(propGroups)
+          .setActiveEvents(propActiveEvents)
+          .setContactForceEventThreshold(prop.isTrippable ? 0.25 : 0.5);
+        const collider = this.world.createCollider(colDesc, body);
+        this.colliderRegistry.set(collider.handle, {
+          kind: 'prop',
+          propId: prop.id,
+          isTrippable: prop.isTrippable,
+        });
+        colliders.push(collider);
+      }
+
+      this.dynamicProps.push({
+        spec: prop,
+        body,
+        collider: colliders[0],
+        colliders,
       });
-      this.dynamicProps.push({ spec: prop, body, collider });
     }
 
     // 3. Compute weapon- & reach-scaled spawn positions for 2-4 fighters
@@ -1060,6 +1143,9 @@ export class CombatWorld {
       jointStiffnessScale: this.config.jointStiffnessScale,
       jointDampingScale: 1.0,
       armorProfile: { ...this.ruleset.armorMap },
+      armorMaterialProfile: this.ruleset.armorMaterialMap
+        ? { ...this.ruleset.armorMaterialMap }
+        : undefined,
     };
     const massScale = this.config.weaponMassScale ?? 1.0;
 
@@ -1078,7 +1164,13 @@ export class CombatWorld {
         spec.id,
         sp.position,
         sp.yaw,
-        { ...baseBodyConfig, armorProfile: { ...this.ruleset.armorMap } },
+        {
+          ...baseBodyConfig,
+          armorProfile: { ...this.ruleset.armorMap },
+          armorMaterialProfile: this.ruleset.armorMaterialMap
+            ? { ...this.ruleset.armorMaterialMap }
+            : undefined,
+        },
         this.colliderRegistry,
         spec.morphology,
         spec.initialPhysiology,
@@ -1144,6 +1236,10 @@ export class CombatWorld {
     return this.weapons[id];
   }
 
+  public getDynamicProps(): ReadonlyArray<DynamicPropRuntime> {
+    return this.dynamicProps;
+  }
+
   public disarmFighter(id: FighterId, impulseDir: Vec3 = { x: 0.4, y: 1.0, z: 0.2 }): boolean {
     return triggerPhysicalDisarm(
       this.rapier,
@@ -1155,24 +1251,28 @@ export class CombatWorld {
   }
 
   /**
-   * Injects a real external collision impulse onto a fighter's held weapon and evaluates checkDisarm().
-   * Used for deterministic external-impulse disarm verification.
+   * Injects a real external collision impulse onto a fighter's held weapon at a specified lever arm (m)
+   * from handR and evaluates instantaneous lever-torque disarm physics.
    */
   public injectWeaponExternalImpulse(
     id: FighterId,
     externalImpulse: number,
     knockDirection: Vec3 = { x: 0.5, y: 0.85, z: 0.2 },
+    leverArmM = DISARM_REF_LEVER_ARM_M,
   ): boolean {
     const wRig = this.weapons[id];
-    accumulateWeaponContactImpulse(wRig, externalImpulse, knockDirection);
-    return checkDisarm(
+    const rig = this.fighters[id];
+    return evaluateLeverTorqueDisarm(
       this.rapier,
       this.world,
       wRig,
       this.colliderRegistry,
+      externalImpulse,
+      leverArmM,
       this.config.disarmThreshold,
       knockDirection,
-      this.fighters[id].physiology,
+      rig.physiology,
+      rig.bioenergetics,
     );
   }
 
@@ -1194,13 +1294,15 @@ export class CombatWorld {
   ): { outcome: TraumaOutcome; events: CombatEvent[] } {
     const defenderRig = this.fighters[defenderId];
     const attackerId: FighterId = params.attackerId ?? (defenderId === 'red' ? 'blue' : 'red');
+    const resolvedPart: BodyPartName =
+      (params.bodyPart as string) === 'torso' ? 'chest' : params.bodyPart;
     const armorRating =
       params.armorRating ??
-      defenderRig.config.armorProfile[params.bodyPart] ??
-      PART_SPECS_MAP[params.bodyPart].defaultArmor;
+      defenderRig.config.armorProfile[resolvedPart] ??
+      PART_SPECS_MAP[resolvedPart].defaultArmor;
 
     const outcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
-      bodyPart: params.bodyPart,
+      bodyPart: resolvedPart,
       hitType: params.hitType,
       damage: params.damage,
       impulse: params.impulse,
@@ -1211,13 +1313,13 @@ export class CombatWorld {
       headMassKg: defenderRig.partSpecs.head.mass,
     });
 
-    const limbPos = defenderRig.parts[params.bodyPart].translation();
+    const limbPos = defenderRig.parts[resolvedPart].translation();
     const pos: Vec3 = { x: limbPos.x, y: limbPos.y, z: limbPos.z };
     const normal: Vec3 = { x: defenderId === 'red' ? 1 : -1, y: 0, z: 0 };
     const events = this.emitTraumaEvents(
       attackerId,
       defenderId,
-      params.bodyPart,
+      resolvedPart,
       pos,
       normal,
       { x: normal.x * params.impulse * this.physicsHz, y: 0, z: 0 },
@@ -1405,7 +1507,7 @@ export class CombatWorld {
       type: 'ESCALATION',
       attacker: attackerId,
       defender: defenderId,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       position: { ...pos },
       normal: { x: 0, y: 1, z: 0 },
       forceVector: { x: 0, y: 0, z: 0 },
@@ -1433,13 +1535,17 @@ export class CombatWorld {
   }
 
   /**
-   * Runtime perturbation helper: apply an external shove impulse to a fighter's torso & pelvis.
+   * Runtime perturbation helper: apply an external shove impulse to a fighter's chest, abdomen & pelvis.
    */
   public applyExternalTorsoShove(fighterId: FighterId, impulse: Vec3): void {
     const rig = this.fighters[fighterId];
     if (!rig || isPhysiologicallyIncapacitated(rig.physiology)) return;
-    rig.parts.torso.applyImpulse(
-      { x: impulse.x * 0.65, y: impulse.y * 0.65, z: impulse.z * 0.65 },
+    rig.parts.chest.applyImpulse(
+      { x: impulse.x * 0.38, y: impulse.y * 0.38, z: impulse.z * 0.38 },
+      true,
+    );
+    rig.parts.abdomen.applyImpulse(
+      { x: impulse.x * 0.27, y: impulse.y * 0.27, z: impulse.z * 0.27 },
       true,
     );
     rig.parts.pelvis.applyImpulse(
@@ -1743,14 +1849,14 @@ export class CombatWorld {
         isAttacking: this.lastActions[id]?.isAttacking ?? false,
       });
       if (physStep.criticalBleedTriggered || physStep.collapsedNow) {
-        const torsoPos = rig.parts.torso.translation();
+        const torsoPos = rig.parts.chest.translation();
         const bleedEv: CombatEvent = {
           id: ++this.eventCounter,
           time: this.simTime,
           type: physStep.collapsedNow ? 'HEMORRHAGIC_COLLAPSE' : 'CRITICAL_BLEED',
           attacker: nearestEnemyId,
           defender: id,
-          bodyPart: 'torso',
+          bodyPart: 'chest',
           position: { x: torsoPos.x, y: torsoPos.y, z: torsoPos.z },
           normal: { x: 0, y: 1, z: 0 },
           forceVector: { x: 0, y: 0, z: 0 },
@@ -1824,7 +1930,7 @@ export class CombatWorld {
                 type: 'YIELD',
                 attacker: id,
                 defender: id,
-                bodyPart: 'torso',
+                bodyPart: 'chest',
                 position: { x: pPos.x, y: pPos.y + 0.5, z: pPos.z },
                 normal: { x: 0, y: 1, z: 0 },
                 forceVector: { x: 0, y: 0, z: 0 },
@@ -1862,7 +1968,7 @@ export class CombatWorld {
           }
         }
 
-        // Check outer disengagement perimeter escape (retreating past disengagement ring)
+        // Check outer disengagement perimeter OR explicit courtyard escape doorway
         if (
           !rig.escaped &&
           (this.boutPhase === 'ACTIVE' || this.boutPhase === 'YIELDED') &&
@@ -1873,7 +1979,13 @@ export class CombatWorld {
           const escapeHalfD = Math.max(2.2, this.arena.playableHalfDepth - 0.35);
           const pastRing =
             Math.abs(pPos.x) >= escapeHalfW || Math.abs(pPos.z) >= escapeHalfD;
-          if (pastRing && enemySep >= 1.8) {
+          const reachedEscapeDoor =
+            this.arena.escapeExits?.some(
+              (exit) =>
+                Math.hypot(pPos.x - exit.position.x, pPos.z - exit.position.z) <=
+                exit.width * 0.5 + 0.55,
+            ) ?? false;
+          if ((pastRing || reachedEscapeDoor) && enemySep >= 1.8) {
             rig.escaped = true;
             const escRingEv: CombatEvent = {
               id: ++this.eventCounter,
@@ -1890,7 +2002,9 @@ export class CombatWorld {
               axialAlignment: 0,
               impulse: 0,
               damage: 0,
-              label: `${rig.name.toUpperCase()} DISENGAGED · ESCAPED`,
+              label: reachedEscapeDoor
+                ? `${rig.name.toUpperCase()} ESCAPED DOORWAY`
+                : `${rig.name.toUpperCase()} DISENGAGED · ESCAPED`,
               heavy: true,
             };
             this.pushEvent(escRingEv);
@@ -1904,7 +2018,9 @@ export class CombatWorld {
             this.scores[loserTeam] = Number((this.scores[loserTeam] - 0.5).toFixed(2));
             this.pendingPostYield = null;
             this.boutPhase = 'ESCAPED';
-            this.boutBannerText = `${rig.name.toUpperCase()} ESCAPED PERIMETER`;
+            this.boutBannerText = reachedEscapeDoor
+              ? `${rig.name.toUpperCase()} ESCAPED COURTYARD`
+              : `${rig.name.toUpperCase()} ESCAPED PERIMETER`;
             this.boutEndResetTimer = 2.4;
             this.finalizeResolvedLedgers(winnerTeam);
           }
@@ -1949,10 +2065,102 @@ export class CombatWorld {
       }
     }
 
-    // Snapshot pre-step head linear velocities so floor/pillar/prop collisions capture true impact speed
+    // Snapshot pre-step head velocity, weapon/unarmed-hand kinematics & blade segments in-place (zero allocations)
     for (const id of this.fighterOrder) {
-      const hv = this.fighters[id].parts.head.linvel();
-      this.preStepHeadVel[id] = { x: hv.x, y: hv.y, z: hv.z };
+      const rig = this.fighters[id];
+      const wRig = this.weapons[id];
+      const hv = rig.parts.head.linvel();
+      let headVelBuf = this.preStepHeadVel[id];
+      if (!headVelBuf) {
+        headVelBuf = { x: hv.x, y: hv.y, z: hv.z };
+        this.preStepHeadVel[id] = headVelBuf;
+      } else {
+        headVelBuf.x = hv.x;
+        headVelBuf.y = hv.y;
+        headVelBuf.z = hv.z;
+      }
+
+      if (wRig?.bladeBody) {
+        const wp = wRig.bladeBody.translation();
+        const wlv = wRig.bladeBody.linvel();
+        const wav = wRig.bladeBody.angvel();
+        let wKin = this.preStepWeaponKin[id];
+        if (!wKin) {
+          wKin = {
+            pos: { x: wp.x, y: wp.y, z: wp.z },
+            linvel: { x: wlv.x, y: wlv.y, z: wlv.z },
+            angvel: { x: wav.x, y: wav.y, z: wav.z },
+          };
+          this.preStepWeaponKin[id] = wKin;
+        } else {
+          wKin.pos.x = wp.x;
+          wKin.pos.y = wp.y;
+          wKin.pos.z = wp.z;
+          wKin.linvel.x = wlv.x;
+          wKin.linvel.y = wlv.y;
+          wKin.linvel.z = wlv.z;
+          wKin.angvel.x = wav.x;
+          wKin.angvel.y = wav.y;
+          wKin.angvel.z = wav.z;
+        }
+      } else if (this.preStepWeaponKin[id]) {
+        delete this.preStepWeaponKin[id];
+      }
+
+      if (!wRig?.bladeBody || wRig.disarmed) {
+        const hr = rig.parts.handR;
+        const hl = rig.parts.handL;
+        const hrP = hr.translation();
+        const hrLv = hr.linvel();
+        const hrAv = hr.angvel();
+        const hlP = hl.translation();
+        const hlLv = hl.linvel();
+        const hlAv = hl.angvel();
+        let hKin = this.preStepHandKin[id];
+        if (!hKin) {
+          hKin = {
+            handR: {
+              pos: { x: hrP.x, y: hrP.y, z: hrP.z },
+              linvel: { x: hrLv.x, y: hrLv.y, z: hrLv.z },
+              angvel: { x: hrAv.x, y: hrAv.y, z: hrAv.z },
+            },
+            handL: {
+              pos: { x: hlP.x, y: hlP.y, z: hlP.z },
+              linvel: { x: hlLv.x, y: hlLv.y, z: hlLv.z },
+              angvel: { x: hlAv.x, y: hlAv.y, z: hlAv.z },
+            },
+          };
+          this.preStepHandKin[id] = hKin;
+        } else {
+          hKin.handR.pos.x = hrP.x;
+          hKin.handR.pos.y = hrP.y;
+          hKin.handR.pos.z = hrP.z;
+          hKin.handR.linvel.x = hrLv.x;
+          hKin.handR.linvel.y = hrLv.y;
+          hKin.handR.linvel.z = hrLv.z;
+          hKin.handR.angvel.x = hrAv.x;
+          hKin.handR.angvel.y = hrAv.y;
+          hKin.handR.angvel.z = hrAv.z;
+          hKin.handL.pos.x = hlP.x;
+          hKin.handL.pos.y = hlP.y;
+          hKin.handL.pos.z = hlP.z;
+          hKin.handL.linvel.x = hlLv.x;
+          hKin.handL.linvel.y = hlLv.y;
+          hKin.handL.linvel.z = hlLv.z;
+          hKin.handL.angvel.x = hlAv.x;
+          hKin.handL.angvel.y = hlAv.y;
+          hKin.handL.angvel.z = hlAv.z;
+        }
+      } else if (this.preStepHandKin[id]) {
+        delete this.preStepHandKin[id];
+      }
+
+      const seg = getWeaponBladeSegmentWorld(wRig);
+      if (seg) {
+        this.prevWeaponSegments[id] = seg;
+      } else if (this.prevWeaponSegments[id]) {
+        delete this.prevWeaponSegments[id];
+      }
     }
 
     // 3. Step Rapier3D physics world
@@ -2112,6 +2320,9 @@ export class CombatWorld {
       }
     });
 
+    // Deterministic swept previous-to-current blade-segment anti-tunneling pass (catches fast slender-blade sweeps)
+    this.runSweptBladeAntiTunneling(stepEvents);
+
     // 6. Update Ruleset State Machine (Afterblow Window, Knockdown, Ring-Out, Clinch Reset, Team Elimination)
     this.updateRulesetState(dt);
 
@@ -2165,18 +2376,26 @@ export class CombatWorld {
     const inertiaScale = rig.scaledSpecs.torsoInertiaRatio;
     const speedFactor = Math.min(1.65, effectiveSpeedXZ / 2.0);
     const torqueMag = 12.5 * inertiaScale * speedFactor;
-    rig.parts.torso.applyTorqueImpulse(
-      { x: dirZ * torqueMag * 0.65, y: 0, z: -dirX * torqueMag * 0.65 },
+    rig.parts.chest.applyTorqueImpulse(
+      { x: dirZ * torqueMag * 0.4, y: 0, z: -dirX * torqueMag * 0.4 },
+      true,
+    );
+    rig.parts.abdomen.applyTorqueImpulse(
+      { x: dirZ * torqueMag * 0.25, y: 0, z: -dirX * torqueMag * 0.25 },
       true,
     );
     rig.parts.pelvis.applyTorqueImpulse(
       { x: dirZ * torqueMag * 0.35, y: 0, z: -dirX * torqueMag * 0.35 },
       true,
     );
-    // Forward-downward stumble momentum nudge on torso + light kick on debris stone
+    // Forward-downward stumble momentum nudge on trunk + light kick on debris stone
     const massScale = rig.scaledSpecs.massRatio;
-    rig.parts.torso.applyImpulse(
-      { x: dirX * 3.4 * massScale, y: -1.1 * massScale, z: dirZ * 3.4 * massScale },
+    rig.parts.chest.applyImpulse(
+      { x: dirX * 2.1 * massScale, y: -0.68 * massScale, z: dirZ * 2.1 * massScale },
+      true,
+    );
+    rig.parts.abdomen.applyImpulse(
+      { x: dirX * 1.3 * massScale, y: -0.42 * massScale, z: dirZ * 1.3 * massScale },
       true,
     );
     hazardBody.applyImpulse(
@@ -2414,7 +2633,7 @@ export class CombatWorld {
       defenderRig.staggerStiffnessFloor = Math.min(defenderRig.staggerStiffnessFloor, 0.48);
 
       const lPos = limbBody.translation();
-      const propPart: BodyPartName = limbMeta.bodyPart ?? 'torso';
+      const propPart: BodyPartName = limbMeta.bodyPart ?? 'chest';
       const propImpulse = Math.max(impulse, impactSpeed * 2.5);
       const propOutcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
         bodyPart: propPart,
@@ -2467,7 +2686,7 @@ export class CombatWorld {
       return events;
     }
 
-    // Case 0b: Held Weapon colliding with Arena / Pillar / Dynamic Prop (external contact impulse)
+    // Case 0b: Held Weapon colliding with Arena / Pillar / Dynamic Prop (instantaneous lever-torque disarm check)
     const isPrimaryWeaponKind = (k: ColliderMeta['kind']): boolean =>
       k === 'blade' ||
       k === 'spearhead' ||
@@ -2484,6 +2703,7 @@ export class CombatWorld {
       const fId = isPrimaryWeaponKind(meta1.kind) ? meta1.fighterId! : meta2.fighterId!;
       const oppId = this.getNearestEnemyId(fId);
       const wBody = isPrimaryWeaponKind(meta1.kind) ? b1 : b2;
+      const wCol = isPrimaryWeaponKind(meta1.kind) ? c1 : c2;
       const envBody = isPrimaryWeaponKind(meta1.kind) ? b2 : b1;
       const envMeta = isPrimaryWeaponKind(meta1.kind) ? meta2 : meta1;
       const envHandle = isPrimaryWeaponKind(meta1.kind) ? h2 : h1;
@@ -2491,8 +2711,6 @@ export class CombatWorld {
       if (!wRig.disarmed && wRig.attachedToHand && wRig.bladeBody) {
         const relVel = subVec3(wBody.linvel(), envBody.linvel());
         const speed = lenVec3(relVel);
-        // Flat floor scrapes slow the blade naturally via friction, never ripping the hilt out of
-        // a fighter's hands; solid arena walls/pillars & dynamic props still apply full disarm stress.
         const isFloorCollider =
           envMeta.kind === 'arena' &&
           this.staticFloorColliders.some((c) => c.handle === envHandle);
@@ -2504,26 +2722,29 @@ export class CombatWorld {
               ? normal
               : { x: -normal.x, y: -normal.y, z: -normal.z },
           );
-          accumulateWeaponContactImpulse(wRig, envImpulse, knockDir);
-          const disarmed = checkDisarm(
+          const handRPos = this.fighters[fId].parts.handR.translation();
+          const cPos = wCol.translation();
+          const leverArmM = Math.max(0.08, lenVec3(subVec3(cPos, handRPos)));
+          const disarmed = evaluateLeverTorqueDisarm(
             this.rapier,
             this.world,
             wRig,
             this.colliderRegistry,
+            envImpulse,
+            leverArmM,
             this.config.disarmThreshold,
             knockDir,
             this.fighters[fId].physiology,
+            this.fighters[fId].bioenergetics,
           );
           if (disarmed) {
-            const wPos = wBody.translation();
-            const pos: Vec3 = { x: wPos.x, y: wPos.y, z: wPos.z };
             const disarmEv: CombatEvent = {
               id: ++this.eventCounter,
               time: this.simTime,
               type: 'DISARM',
               attacker: oppId,
               defender: fId,
-              position: pos,
+              position: { x: cPos.x, y: cPos.y, z: cPos.z },
               normal: knockDir,
               forceVector: totalForce,
               impactSpeed: speed,
@@ -2531,7 +2752,7 @@ export class CombatWorld {
               axialAlignment: 0,
               impulse: envImpulse,
               damage: 0,
-              label: `DISARM! (${envImpulse.toFixed(1)} N·s)`,
+              label: `DISARM! (${(envImpulse * leverArmM).toFixed(1)} N·m·s)`,
               heavy: true,
             };
             this.pushEvent(disarmEv);
@@ -2565,12 +2786,21 @@ export class CombatWorld {
 
     // Case A: Weapon-on-Weapon / Buckler Shield Bind & Parry!
     if (isWeapon1 && isWeapon2) {
-      const p1 = b1.translation();
-      const p2 = b2.translation();
+      const seg1 = getWeaponBladeSegmentWorld(this.weapons[meta1.fighterId]);
+      const seg2 = getWeaponBladeSegmentWorld(this.weapons[meta2.fighterId]);
+      const p1Col = c1.translation();
+      const p2Col = c2.translation();
+      let contact1: Vec3 = { x: p1Col.x, y: p1Col.y, z: p1Col.z };
+      let contact2: Vec3 = { x: p2Col.x, y: p2Col.y, z: p2Col.z };
+      if (seg1 && seg2 && meta1.kind !== 'shield' && meta2.kind !== 'shield') {
+        const closest = closestPointsBetweenSegments(seg1.hilt, seg1.tip, seg2.hilt, seg2.tip);
+        contact1 = closest.pointA;
+        contact2 = closest.pointB;
+      }
       const midPos: Vec3 = {
-        x: (p1.x + p2.x) * 0.5,
-        y: (p1.y + p2.y) * 0.5,
-        z: (p1.z + p2.z) * 0.5,
+        x: (contact1.x + contact2.x) * 0.5,
+        y: (contact1.y + contact2.y) * 0.5,
+        z: (contact1.z + contact2.z) * 0.5,
       };
 
       // Record immediate tactile blade contact force for both fighters (zero visual delay!)
@@ -2590,13 +2820,14 @@ export class CombatWorld {
       if (isBucklerBlock) {
         const shieldOwner = meta1.kind === 'shield' ? meta1.fighterId : meta2.fighterId;
         const incomingBody = meta1.kind === 'shield' ? b2 : b1;
+        const incomingPos = meta1.kind === 'shield' ? contact2 : contact1;
+        const shieldTf = getShieldWorldTransform(this.weapons[shieldOwner]);
+        const shieldPos = shieldTf ? shieldTf.position : (meta1.kind === 'shield' ? contact1 : contact2);
         this.shieldBlockUntil[shieldOwner] = Math.max(
           this.shieldBlockUntil[shieldOwner],
           this.simTime + 0.14,
         );
-        const deflectDir = normalizeVec3(
-          subVec3(incomingBody.translation(), (meta1.kind === 'shield' ? b1 : b2).translation()),
-        );
+        const deflectDir = normalizeVec3(subVec3(incomingPos, shieldPos));
         incomingBody.applyImpulse(
           {
             x: deflectDir.x * 4.2,
@@ -2649,12 +2880,13 @@ export class CombatWorld {
         addStressSpike(this.fighters[meta1.fighterId].physiology, 0.06);
         addStressSpike(this.fighters[meta2.fighterId].physiology, 0.06);
 
-        // Physical Disarm check strictly from accumulated real external collision impulses
-        for (const [fId, otherId, knockDir] of [
-          [meta1.fighterId, meta2.fighterId, normal] as const,
+        // Instantaneous Lever-Torque Disarm evaluation at true world contact lever arm from handR
+        for (const [fId, otherId, cPos, knockDir] of [
+          [meta1.fighterId, meta2.fighterId, contact1, normal] as const,
           [
             meta2.fighterId,
             meta1.fighterId,
+            contact2,
             { x: -normal.x, y: -normal.y, z: -normal.z },
           ] as const,
         ]) {
@@ -2664,15 +2896,20 @@ export class CombatWorld {
             !wRig.disarmed &&
             wRig.attachedToHand;
           if (holdsPrimaryWeapon) {
-            accumulateWeaponContactImpulse(wRig, effectiveImpulse, knockDir);
-            const disarmed = checkDisarm(
+            const handRPos = this.fighters[fId].parts.handR.translation();
+            const leverArmM = Math.max(0.08, lenVec3(subVec3(cPos, handRPos)));
+            const fRig = this.fighters[fId];
+            const disarmed = evaluateLeverTorqueDisarm(
               this.rapier,
               this.world,
               wRig,
               this.colliderRegistry,
+              effectiveImpulse,
+              leverArmM,
               this.config.disarmThreshold,
               knockDir,
-              this.fighters[fId].physiology,
+              fRig.physiology,
+              fRig.bioenergetics,
             );
             if (disarmed) {
               const disarmEv: CombatEvent = {
@@ -2689,7 +2926,7 @@ export class CombatWorld {
                 axialAlignment: 0,
                 impulse: effectiveImpulse,
                 damage: 0,
-                label: `DISARM! (${effectiveImpulse.toFixed(1)} N·s)`,
+                label: `DISARM! (${(effectiveImpulse * leverArmM).toFixed(1)} N·m·s)`,
                 heavy: true,
               };
               this.pushEvent(disarmEv);
@@ -2716,6 +2953,7 @@ export class CombatWorld {
     let limbMeta: ColliderMeta;
     let weaponBody: RAPIER.RigidBody;
     let limbBody: RAPIER.RigidBody;
+    let weaponColliderPos: Vec3;
 
     if (isWeapon1 && meta2.kind === 'limb') {
       attackerId = meta1.fighterId;
@@ -2724,6 +2962,8 @@ export class CombatWorld {
       limbMeta = meta2;
       weaponBody = b1;
       limbBody = b2;
+      const wp = c1.translation();
+      weaponColliderPos = { x: wp.x, y: wp.y, z: wp.z };
     } else if (isWeapon2 && meta1.kind === 'limb') {
       attackerId = meta2.fighterId;
       defenderId = meta1.fighterId;
@@ -2731,6 +2971,8 @@ export class CombatWorld {
       limbMeta = meta1;
       weaponBody = b2;
       limbBody = b1;
+      const wp = c2.translation();
+      weaponColliderPos = { x: wp.x, y: wp.y, z: wp.z };
     } else if (meta1.kind === 'limb' && meta2.kind === 'limb') {
       // Mid-fight disarm adaptation: disarmed fighters can strike/shove with bare fists!
       const isHand1 =
@@ -2746,6 +2988,8 @@ export class CombatWorld {
         limbMeta = meta2;
         weaponBody = b1;
         limbBody = b2;
+        const wp = c1.translation();
+        weaponColliderPos = { x: wp.x, y: wp.y, z: wp.z };
       } else if (isHand2) {
         attackerId = meta2.fighterId;
         defenderId = meta1.fighterId;
@@ -2753,6 +2997,8 @@ export class CombatWorld {
         limbMeta = meta1;
         weaponBody = b2;
         limbBody = b1;
+        const wp = c2.translation();
+        weaponColliderPos = { x: wp.x, y: wp.y, z: wp.z };
       } else {
         return null;
       }
@@ -2760,15 +3006,10 @@ export class CombatWorld {
       return null;
     }
 
-    const attackerRig = this.fighters[attackerId];
-    const defenderRig = this.fighters[defenderId];
-    const isFriendlyFire = attackerRig.team === defenderRig.team;
-
     const attackerWeapon = this.weapons[attackerId];
     const isBladedContact =
       weaponMeta.kind === 'blade' || weaponMeta.kind === 'spearhead';
     const isMaceHeadContact = weaponMeta.kind === 'macehead';
-    // Loose disarmed weapons on the ground do not score clean hits
     if (
       (isBladedContact || isMaceHeadContact || weaponMeta.kind === 'shaft') &&
       attackerWeapon.disarmed
@@ -2776,83 +3017,180 @@ export class CombatWorld {
       return null;
     }
 
-    // Active Buckler deflection window prevents high-speed CCD blade follow-through bleed damage
-    if (
-      (isBladedContact || isMaceHeadContact || weaponMeta.kind === 'shaft') &&
-      this.simTime < (this.shieldBlockUntil[defenderId] ?? -1)
-    ) {
-      return null;
-    }
-
-    const bodyPart = limbMeta.bodyPart ?? 'torso';
-    const partSpec = PART_SPECS_MAP[bodyPart];
-    const armorRating = defenderRig.config.armorProfile[bodyPart] ?? partSpec.defaultArmor;
-
-    // Estimate weapon velocity at contact point (linear + angular cross r) BEFORE applying arrest
+    const bodyPart = limbMeta.bodyPart ?? 'chest';
     const limbPos = limbBody.translation();
-    const weaponPos = weaponBody.translation();
-    const r = subVec3(limbPos, weaponPos);
-    const wLin = weaponBody.linvel();
-    const wAng = weaponBody.angvel();
-    const weaponVelAtContact = addVec3(wLin, crossVec3(wAng, r));
-    const targetVel = limbBody.linvel();
-
-    const wTransform = getWeaponWorldTransform(attackerWeapon);
     const isPrimaryWeaponContact =
       isBladedContact ||
       isMaceHeadContact ||
       weaponMeta.kind === 'shaft' ||
       weaponMeta.kind === 'crossguard';
+    const r = subVec3(limbPos, weaponBody.translation());
+    const liveWeaponVelAtContact = addVec3(weaponBody.linvel(), crossVec3(weaponBody.angvel(), r));
+    const liveTargetVel = limbBody.linvel();
+    const preKin = isPrimaryWeaponContact
+      ? this.preStepWeaponKin[attackerId]
+      : weaponMeta.bodyPart === 'handL' || weaponMeta.kind === 'shield'
+        ? this.preStepHandKin[attackerId]?.handL
+        : this.preStepHandKin[attackerId]?.handR;
+    const preWeaponVelAtContact = preKin
+      ? addVec3(preKin.linvel, crossVec3(preKin.angvel, subVec3(limbPos, preKin.pos)))
+      : liveWeaponVelAtContact;
+    const preTargetVel =
+      bodyPart === 'head' ? (this.preStepHeadVel[defenderId] ?? liveTargetVel) : liveTargetVel;
+
+    const resolvedEvents = this.resolveWeaponLimbImpact({
+      attackerId,
+      defenderId,
+      weaponKind: weaponMeta.kind,
+      attackerHandPart: weaponMeta.bodyPart,
+      bodyPart,
+      limbBody,
+      weaponBody,
+      weaponVelAtContact: preWeaponVelAtContact,
+      targetVel: preTargetVel,
+      liveWeaponVelAtContact,
+      liveTargetVel,
+      contactRefPos: weaponColliderPos,
+      rawNormal: normal,
+      impulse,
+      totalForce,
+      isPrimaryWeaponContact,
+    });
+    if (resolvedEvents && resolvedEvents.length > 0) {
+      events.push(...resolvedEvents);
+    }
+    return events.length > 0 ? events : null;
+  }
+
+  private resolveWeaponLimbImpact(params: {
+    attackerId: FighterId;
+    defenderId: FighterId;
+    weaponKind: ColliderMeta['kind'];
+    attackerHandPart?: BodyPartName;
+    bodyPart: BodyPartName;
+    limbBody: RAPIER.RigidBody;
+    weaponBody: RAPIER.RigidBody;
+    weaponVelAtContact: Vec3;
+    targetVel: Vec3;
+    liveWeaponVelAtContact?: Vec3;
+    liveTargetVel?: Vec3;
+    contactRefPos: Vec3;
+    rawNormal: Vec3;
+    impulse: number;
+    totalForce: Vec3;
+    isPrimaryWeaponContact: boolean;
+  }): CombatEvent[] | null {
+    const {
+      attackerId,
+      defenderId,
+      weaponKind,
+      attackerHandPart,
+      bodyPart,
+      limbBody,
+      weaponBody,
+      weaponVelAtContact,
+      targetVel,
+      liveWeaponVelAtContact,
+      liveTargetVel,
+      contactRefPos,
+      rawNormal,
+      impulse,
+      totalForce,
+      isPrimaryWeaponContact,
+    } = params;
+
+    const events: CombatEvent[] = [];
+    const attackerRig = this.fighters[attackerId];
+    const defenderRig = this.fighters[defenderId];
+    const attackerWeapon = this.weapons[attackerId];
+    const isFriendlyFire = attackerRig.team === defenderRig.team;
+
+    const isBladedContact = weaponKind === 'blade' || weaponKind === 'spearhead';
+    const isMaceHeadContact = weaponKind === 'macehead';
+
+    // Active Buckler deflection window prevents high-speed CCD blade follow-through bleed damage
+    if (
+      (isBladedContact || isMaceHeadContact || weaponKind === 'shaft') &&
+      this.simTime < (this.shieldBlockUntil[defenderId] ?? -1)
+    ) {
+      return null;
+    }
+
+    const partSpec = PART_SPECS_MAP[bodyPart];
+    const armorMaterial =
+      defenderRig.config.armorMaterialProfile?.[bodyPart] ??
+      this.ruleset.armorMaterialMap?.[bodyPart];
+    const armorRating = armorMaterial
+      ? armorMaterialToScalar(armorMaterial)
+      : (defenderRig.config.armorProfile[bodyPart] ?? partSpec.defaultArmor);
+
+    const limbPos = limbBody.translation();
+    const wLin = weaponBody.linvel();
+    const wAng = weaponBody.angvel();
+    const wTransform = getWeaponWorldTransform(attackerWeapon);
     const weaponRotation =
       isPrimaryWeaponContact && wTransform ? wTransform.rotation : weaponBody.rotation();
 
-    // Anti-Clip Contact-Normal Velocity Cancellation + Restitution + 75ms Inward-Torque Arrest:
-    // Applies on EVERY contact substep (even during hit cooldown) so shoulder motors never force
-    // a blade through an opponent's torso/armor!
+    // Orient target outward normal cleanly (from limb toward incoming weapon, opposing inward relVel)
+    const dirToRef = subVec3(contactRefPos, limbPos);
+    const relVel = subVec3(weaponVelAtContact, targetVel);
+    const liveTarget = liveTargetVel ?? targetVel;
+    const liveRelVel = subVec3(liveWeaponVelAtContact ?? weaponVelAtContact, liveTarget);
+    let normalOut =
+      lenVec3(rawNormal) > 1e-4 ? normalizeVec3(rawNormal) : normalizeVec3(dirToRef);
+    const projPre = dotVec3(normalOut, relVel);
+    if (Math.abs(projPre) > 0.15) {
+      if (projPre > 0) {
+        normalOut = { x: -normalOut.x, y: -normalOut.y, z: -normalOut.z };
+      }
+    } else if (lenVec3(dirToRef) > 1e-3 && dotVec3(normalOut, dirToRef) < 0) {
+      normalOut = { x: -normalOut.x, y: -normalOut.y, z: -normalOut.z };
+    }
+
+    // Anti-Clip Contact-Normal Velocity Cancellation + Restitution + 35ms High-Speed Inward-Torque Arrest
     if (isPrimaryWeaponContact && !attackerWeapon.disarmed && attackerWeapon.attachedToHand) {
-      const attackerRig = this.fighters[attackerId];
-      const attackerHandPos = wTransform ? wTransform.position : weaponPos;
-      const outNormal = normalizeVec3(subVec3(attackerHandPos, limbPos));
-      const relInto = dotVec3(subVec3(weaponVelAtContact, targetVel), outNormal);
-      if (relInto < -0.1) {
-        const bounceRestitution = armorRating >= 0.7 ? 0.42 : 0.18;
-        const deltaV = -(1 + bounceRestitution) * relInto;
+      const liveInto = dotVec3(liveRelVel, normalOut);
+      if (liveInto < -0.1) {
+        const bounceRestitution = (armorMaterial?.rigidity ?? armorRating) >= 0.6 ? 0.42 : 0.18;
+        const deltaV = -(1 + bounceRestitution) * liveInto;
         weaponBody.setLinvel(
           {
-            x: wLin.x + outNormal.x * deltaV * 0.85,
-            y: wLin.y + outNormal.y * deltaV * 0.85,
-            z: wLin.z + outNormal.z * deltaV * 0.85,
+            x: wLin.x + normalOut.x * deltaV * 0.85,
+            y: wLin.y + normalOut.y * deltaV * 0.85,
+            z: wLin.z + normalOut.z * deltaV * 0.85,
           },
           true,
         );
-        // Brake high angular sweep velocity so the blade rebounds cleanly instead of tunneling
         weaponBody.setAngvel(
           { x: wAng.x * 0.2, y: wAng.y * 0.2, z: wAng.z * 0.2 },
           true,
         );
-        // Also cancel inward momentum on lowerArmR & upperArmR so arm weight doesn't shove blade through
         for (const armPart of ['lowerArmR', 'upperArmR'] as const) {
           const ab = attackerRig.parts[armPart];
           const av = ab.linvel();
-          const armInto = dotVec3(subVec3(av, targetVel), outNormal);
+          const armInto = dotVec3(subVec3(av, liveTarget), normalOut);
           if (armInto < 0) {
             const corr = -(1 + bounceRestitution * 0.5) * armInto * 0.75;
             ab.setLinvel(
               {
-                x: av.x + outNormal.x * corr,
-                y: av.y + outNormal.y * corr,
-                z: av.z + outNormal.z * corr,
+                x: av.x + normalOut.x * corr,
+                y: av.y + normalOut.y * corr,
+                z: av.z + normalOut.z * corr,
               },
               true,
             );
           }
         }
       }
-      attackerRig.weaponArrestTimer = 0.08;
-      attackerRig.weaponArrestNormal = outNormal;
+      const preInto = Math.min(dotVec3(relVel, normalOut), liveInto);
+      const contactRelSpeed = Math.max(lenVec3(relVel), lenVec3(liveRelVel));
+      if (preInto < -0.35 && contactRelSpeed > 2.2) {
+        attackerRig.weaponArrestTimer = Math.max(attackerRig.weaponArrestTimer, 0.035);
+        attackerRig.weaponArrestNormal = normalOut;
+      }
     }
 
-    const cooldownKey = `hit_${attackerId}_${defenderId}_${weaponMeta.kind}`;
+    const cooldownKey = `hit_${attackerId}_${defenderId}_${weaponKind}`;
     const prevTime = this.hitCooldowns.get(cooldownKey) ?? -99;
     if (this.simTime - prevTime < 0.28) return null;
 
@@ -2860,26 +3198,44 @@ export class CombatWorld {
       return null;
     }
 
+    const kindMassFactor = isMaceHeadContact
+      ? 1.05
+      : weaponKind === 'spearhead'
+        ? 0.95
+        : weaponKind === 'shaft'
+          ? 0.65
+          : 0.85;
+    const weaponEffectiveMassKg = isPrimaryWeaponContact
+      ? Math.max(
+          0.45,
+          attackerWeapon.weaponTotalMass * kindMassFactor +
+            (attackerWeapon.offhandGripActive ? 0.45 : 0.25),
+        )
+      : Math.max(0.85, weaponBody.mass() - attackerRig.partSpecs.handR.mass + 1.15);
+
     const evalResult = evaluateCombatHit({
       weaponRotation,
       weaponVelocityAtContact: weaponVelAtContact,
       targetVelocityAtContact: targetVel,
-      contactNormal: normal,
+      contactNormal: normalOut,
       contactImpulse: impulse,
       isBladed: isBladedContact,
-      isSpearhead: weaponMeta.kind === 'spearhead',
+      isDoubleEdged: attackerWeapon.spec.isDoubleEdged,
+      isSpearhead: weaponKind === 'spearhead',
       isMaceHead: isMaceHeadContact,
       armorPenetration: attackerWeapon.spec.armorPenetration,
-      isShaft: weaponMeta.kind === 'shaft',
+      isShaft: weaponKind === 'shaft',
+      weaponEffectiveMassKg,
       bodyPart,
       partDamageMultiplier: partSpec.damageMultiplier,
       armorRating,
+      armorMaterial,
       ruleset: this.ruleset,
       boneFragility: defenderRig.morphology.boneFragility,
       headMassKg: defenderRig.partSpecs.head.mass,
     });
 
-    if (evalResult.impactSpeed < 2.0 && evalResult.damage <= 0 && evalResult.headG < 18) {
+    if (evalResult.impactSpeed < 1.6 && evalResult.damage <= 0 && evalResult.headG < 18) {
       return null;
     }
 
@@ -2904,8 +3260,8 @@ export class CombatWorld {
       );
     }
 
-    // Physical knockback impulse on struck limb (amplified on shoves/heavy hits)
-    const knockDir = normalizeVec3(subVec3(weaponVelAtContact, targetVel));
+    // Physical knockback impulse on struck limb
+    const knockDir = normalizeVec3(relVel);
     const knockMag =
       evalResult.hitType === 'BLUNT'
         ? Math.min(28, 6 + evalResult.impulse * 0.9)
@@ -2922,7 +3278,6 @@ export class CombatWorld {
     );
 
     const hitPos: Vec3 = { x: limbPos.x, y: limbPos.y, z: limbPos.z };
-    // Apply 3-pillar physiological trauma: localized integrity, bone fracture, head G-force CNS shock, & vital bleeding
     const traumaOutcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
       bodyPart,
       hitType: evalResult.hitType,
@@ -2931,7 +3286,7 @@ export class CombatWorld {
       armorRating,
       boneFragility: defenderRig.morphology.boneFragility,
       isMaceHead: isMaceHeadContact,
-      isSpearhead: weaponMeta.kind === 'spearhead',
+      isSpearhead: weaponKind === 'spearhead',
       headG: evalResult.headG,
       headRotAccelRadS2: evalResult.headRotAccelRadS2,
       cnsShockDelta: evalResult.cnsShockDelta,
@@ -2946,12 +3301,13 @@ export class CombatWorld {
       defender: defenderId,
       bodyPart,
       position: hitPos,
-      normal,
+      normal: normalOut,
       forceVector: totalForce,
       impactSpeed: evalResult.impactSpeed,
       edgeAlignment: evalResult.edgeAlignment,
       axialAlignment: evalResult.axialAlignment,
       impulse: evalResult.impulse,
+      impactEnergyJ: evalResult.impactEnergyJ,
       damage: evalResult.damage,
       label: isFriendlyFire
         ? `FRIENDLY FIRE! · ${evalResult.label}`
@@ -2976,7 +3332,7 @@ export class CombatWorld {
       defenderId,
       bodyPart,
       hitPos,
-      normal,
+      normalOut,
       totalForce,
       evalResult.impactSpeed,
       evalResult.impulse,
@@ -2984,6 +3340,94 @@ export class CombatWorld {
     );
     if (traumaEvents.length > 0) {
       events.push(...traumaEvents);
+    }
+
+    // Immediate disarm on acute right-arm fracture or CNS knockout
+    const defenderWeapon = this.weapons[defenderId];
+    if (
+      defenderWeapon &&
+      !defenderWeapon.disarmed &&
+      defenderWeapon.attachedToHand &&
+      (traumaOutcome.cnsKnockoutNow ||
+        (traumaOutcome.fracturedNow && bodyPartToRegion(bodyPart) === 'armR'))
+    ) {
+      if (
+        triggerPhysicalDisarm(
+          this.rapier,
+          this.world,
+          defenderWeapon,
+          this.colliderRegistry,
+          knockDir,
+        )
+      ) {
+        const dropEv: CombatEvent = {
+          id: ++this.eventCounter,
+          time: this.simTime,
+          type: 'DISARM',
+          attacker: attackerId,
+          defender: defenderId,
+          bodyPart,
+          position: hitPos,
+          normal: knockDir,
+          forceVector: totalForce,
+          impactSpeed: evalResult.impactSpeed,
+          edgeAlignment: 0,
+          axialAlignment: 0,
+          impulse: evalResult.impulse,
+          impactEnergyJ: evalResult.impactEnergyJ,
+          damage: 0,
+          label: traumaOutcome.cnsKnockoutNow
+            ? 'WEAPON DROPPED (KNOCKOUT)'
+            : 'WEAPON DROPPED (ARM FRACTURE)',
+          heavy: true,
+        };
+        this.pushEvent(dropEv);
+        events.push(dropEv);
+      }
+    }
+
+    // Self-impact metacarpal/hand trauma for high-impulse bare-knuckle punches against skull or rigid armor
+    if (
+      weaponKind === 'fist' &&
+      !isPaddedGlovePreset(attackerWeapon.spec.id) &&
+      (bodyPart === 'head' || (armorMaterial?.rigidity ?? 0) >= 0.45 || armorRating >= 0.5) &&
+      (evalResult.impulse >= 6.5 || evalResult.impactEnergyJ >= 22)
+    ) {
+      const strikingHand: BodyPartName = attackerHandPart === 'handL' ? 'handL' : 'handR';
+      const rigidity = armorMaterial?.rigidity ?? (armorRating >= 0.5 ? armorRating : 0);
+      const hardFactor = (bodyPart === 'head' ? 1.0 : 0.72) * (1 + rigidity * 0.85);
+      const selfDmg = Math.min(
+        34,
+        Math.max(
+          (evalResult.impactEnergyJ - 14) * 0.24 * hardFactor,
+          (evalResult.impulse - 5.5) * 1.8 * hardFactor,
+          4.5,
+        ),
+      );
+      const selfImpulse = evalResult.impulse * (0.68 + rigidity * 0.35);
+      const handPos = attackerRig.parts[strikingHand].translation();
+      const selfOutcome = evaluateHitPhysiologicalTrauma(attackerRig.physiology, {
+        bodyPart: strikingHand,
+        hitType: 'BLUNT',
+        damage: selfDmg,
+        impulse: selfImpulse,
+        armorRating: attackerRig.config.armorProfile[strikingHand] ?? 0,
+        boneFragility: attackerRig.morphology.boneFragility,
+        headMassKg: attackerRig.partSpecs.head.mass,
+      });
+      events.push(
+        ...this.emitTraumaEvents(
+          defenderId,
+          attackerId,
+          strikingHand,
+          { x: handPos.x, y: handPos.y, z: handPos.z },
+          { x: -normalOut.x, y: -normalOut.y, z: -normalOut.z },
+          { x: -totalForce.x, y: -totalForce.y, z: -totalForce.z },
+          evalResult.impactSpeed,
+          selfImpulse,
+          selfOutcome,
+        ),
+      );
     }
 
     // Bio-Economic accounting: damage totals, restraint violations, post-yield execution & escalation
@@ -3003,12 +3447,13 @@ export class CombatWorld {
             defender: defenderId,
             bodyPart,
             position: hitPos,
-            normal,
+            normal: normalOut,
             forceVector: totalForce,
             impactSpeed: evalResult.impactSpeed,
             edgeAlignment: evalResult.edgeAlignment,
             axialAlignment: evalResult.axialAlignment,
             impulse: evalResult.impulse,
+            impactEnergyJ: evalResult.impactEnergyJ,
             damage: evalResult.damage,
             label: `RESTRAINT VIOLATION · STRUCK YIELDED FOE`,
             heavy: true,
@@ -3047,12 +3492,13 @@ export class CombatWorld {
               defender: defenderId,
               bodyPart,
               position: hitPos,
-              normal,
+              normal: normalOut,
               forceVector: totalForce,
               impactSpeed: evalResult.impactSpeed,
               edgeAlignment: evalResult.edgeAlignment,
               axialAlignment: evalResult.axialAlignment,
               impulse: evalResult.impulse,
+              impactEnergyJ: evalResult.impactEnergyJ,
               damage: evalResult.damage,
               label: `SURRENDER EXECUTED · NO QUARTER`,
               heavy: true,
@@ -3084,12 +3530,13 @@ export class CombatWorld {
             defender: defenderId,
             bodyPart,
             position: hitPos,
-            normal,
+            normal: normalOut,
             forceVector: totalForce,
             impactSpeed: evalResult.impactSpeed,
             edgeAlignment: evalResult.edgeAlignment,
             axialAlignment: evalResult.axialAlignment,
             impulse: evalResult.impulse,
+            impactEnergyJ: evalResult.impactEnergyJ,
             damage: evalResult.damage,
             label: `RESTRAINT VIOLATION · ${attackerProfile.shortLabel.toUpperCase()}`,
             heavy: true,
@@ -3118,6 +3565,246 @@ export class CombatWorld {
     }
 
     return events;
+  }
+
+  /**
+   * Deterministic previous-to-current swept blade-segment check preventing slender blades (hx=0.014m)
+   * from tunneling across opponent limbs or opposing blades during fast rotational sweeps.
+   */
+  private runSweptBladeAntiTunneling(stepEvents: CombatEvent[]): void {
+    if (this.stepCount < 2) return;
+
+    const currentSegs: Partial<Record<FighterId, WeaponBladeSegment>> = {};
+    for (const id of this.fighterOrder) {
+      if (!this.isFighterAlive(id)) continue;
+      const seg = getWeaponBladeSegmentWorld(this.weapons[id]);
+      if (seg) currentSegs[id] = seg;
+    }
+
+    // 1. Swept Blade-vs-Opposing-Blade bind check
+    for (let i = 0; i < this.fighterOrder.length; i++) {
+      const fA = this.fighterOrder[i];
+      const prevA = this.prevWeaponSegments[fA];
+      const currA = currentSegs[fA];
+      if (!prevA || !currA) continue;
+      const sweepA = Math.max(
+        lenVec3(subVec3(currA.hilt, prevA.hilt)),
+        lenVec3(subVec3(currA.tip, prevA.tip)),
+      );
+      for (let j = i + 1; j < this.fighterOrder.length; j++) {
+        const fB = this.fighterOrder[j];
+        const prevB = this.prevWeaponSegments[fB];
+        const currB = currentSegs[fB];
+        if (!prevB || !currB) continue;
+        const sweepB = Math.max(
+          lenVec3(subVec3(currB.hilt, prevB.hilt)),
+          lenVec3(subVec3(currB.tip, prevB.tip)),
+        );
+        if (Math.max(sweepA, sweepB) <= 0.012) continue;
+
+        const parryKey = `parry_swept_${fA}_${fB}`;
+        const lastParry = this.hitCooldowns.get(parryKey) ?? -99;
+        if (this.simTime - lastParry <= 0.22) continue;
+
+        const sweepHit = detectSweptBladeSegmentHit(
+          prevA,
+          currA,
+          currB.hilt,
+          currB.tip,
+          currA.radius + currB.radius + 0.012,
+        );
+        if (!sweepHit) continue;
+
+        const relVel = subVec3(currA.linvel, currB.linvel);
+        const speed = lenVec3(relVel);
+        if (speed <= 2.8) continue;
+
+        this.hitCooldowns.set(parryKey, this.simTime);
+        const effectiveImpulse = Math.max(2.4, speed * 1.45);
+        const midPos = {
+          x: (sweepHit.bladePoint.x + sweepHit.contactPoint.x) * 0.5,
+          y: (sweepHit.bladePoint.y + sweepHit.contactPoint.y) * 0.5,
+          z: (sweepHit.bladePoint.z + sweepHit.contactPoint.z) * 0.5,
+        };
+        const nVec = sweepHit.contactNormal;
+        const fVec = {
+          x: nVec.x * effectiveImpulse * this.physicsHz,
+          y: nVec.y * effectiveImpulse * this.physicsHz,
+          z: nVec.z * effectiveImpulse * this.physicsHz,
+        };
+        this.obsBuilder.recordImmediateBladeContactForce(fA, fVec);
+        this.obsBuilder.recordImmediateBladeContactForce(fB, {
+          x: -fVec.x,
+          y: -fVec.y,
+          z: -fVec.z,
+        });
+        const parryEv: CombatEvent = {
+          id: ++this.eventCounter,
+          time: this.simTime,
+          type: 'PARRY',
+          attacker: fA,
+          defender: fB,
+          position: midPos,
+          normal: nVec,
+          forceVector: fVec,
+          impactSpeed: speed,
+          edgeAlignment: 0,
+          axialAlignment: 0,
+          impulse: effectiveImpulse,
+          damage: 0,
+          label: `BLADE BIND · ${effectiveImpulse.toFixed(1)} N·s`,
+          heavy: effectiveImpulse > 10 || speed > 6.5,
+        };
+        this.pushEvent(parryEv);
+        stepEvents.push(parryEv);
+      }
+    }
+
+    // 2. Swept Blade-vs-Opponent Limb anti-tunneling check
+    const SWEPT_LIMB_PARTS: readonly BodyPartName[] = [
+      'head',
+      'chest',
+      'abdomen',
+      'clavicleL',
+      'clavicleR',
+      'upperArmL',
+      'upperArmR',
+      'lowerArmL',
+      'lowerArmR',
+      'handL',
+      'handR',
+      'pelvis',
+      'thighL',
+      'thighR',
+      'shinL',
+      'shinR',
+    ];
+
+    for (const attackerId of this.fighterOrder) {
+      const prevSeg = this.prevWeaponSegments[attackerId];
+      const currSeg = currentSegs[attackerId];
+      if (!prevSeg || !currSeg) continue;
+      const tipMove = lenVec3(subVec3(currSeg.tip, prevSeg.tip));
+      const hiltMove = lenVec3(subVec3(currSeg.hilt, prevSeg.hilt));
+      if (Math.max(tipMove, hiltMove) <= 0.012) continue;
+
+      const attackerWeapon = this.weapons[attackerId];
+      const attackerRig = this.fighters[attackerId];
+      const weaponKind: ColliderMeta['kind'] = attackerWeapon.spec.isPolearm
+        ? 'spearhead'
+        : attackerWeapon.spec.isBluntWeapon
+          ? 'macehead'
+          : 'blade';
+      const wBody = attackerWeapon.bladeBody;
+      const wTransform = getWeaponWorldTransform(attackerWeapon);
+      if (!wBody || !wTransform) continue;
+
+      for (const defenderId of this.fighterOrder) {
+        if (defenderId === attackerId) continue;
+        const defenderRig = this.fighters[defenderId];
+        if (!this.friendlyFireEnabled && defenderRig.team === attackerRig.team) continue;
+        if (this.simTime < (this.shieldBlockUntil[defenderId] ?? -1)) continue;
+
+        const cooldownKey = `hit_${attackerId}_${defenderId}_${weaponKind}`;
+        const prevHit = this.hitCooldowns.get(cooldownKey) ?? -99;
+        if (this.simTime - prevHit < 0.28) continue;
+
+        const oppWeapon = this.weapons[defenderId];
+        const shieldTf = oppWeapon ? getShieldWorldTransform(oppWeapon) : null;
+        const shieldRadius = oppWeapon?.spec.shieldRadius ?? 0.175;
+
+        for (const bodyPart of SWEPT_LIMB_PARTS) {
+          const limbBody = defenderRig.parts[bodyPart];
+          const pSpec = defenderRig.partSpecs[bodyPart];
+          if (!limbBody || !pSpec) continue;
+
+          const lPos = limbBody.translation();
+          const lRot = limbBody.rotation();
+          let partA: Vec3;
+          let partB: Vec3;
+          let partR: number;
+
+          if (pSpec.shape === 'capsule') {
+            const hh = pSpec.halfHeight ?? 0.12;
+            const axisOffset = rotateVec3ByQuat({ x: 0, y: hh, z: 0 }, lRot);
+            partA = subVec3(lPos, axisOffset);
+            partB = addVec3(lPos, axisOffset);
+            partR = pSpec.radius ?? 0.05;
+          } else if (pSpec.shape === 'box') {
+            const he = pSpec.halfExtents ?? { x: 0.12, y: 0.12, z: 0.1 };
+            const axisOffset = rotateVec3ByQuat({ x: 0, y: he.y * 0.75, z: 0 }, lRot);
+            partA = subVec3(lPos, axisOffset);
+            partB = addVec3(lPos, axisOffset);
+            partR = Math.min(he.x, he.z) * 0.95;
+          } else {
+            partA = { x: lPos.x, y: lPos.y, z: lPos.z };
+            partB = { x: lPos.x, y: lPos.y, z: lPos.z };
+            partR = pSpec.radius ?? 0.1;
+          }
+
+          const hit = detectSweptBladeSegmentHit(
+            prevSeg,
+            currSeg,
+            partA,
+            partB,
+            currSeg.radius + partR,
+          );
+          if (!hit) continue;
+
+          if (shieldTf) {
+            const dShield = lenVec3(subVec3(hit.bladePoint, shieldTf.position));
+            if (dShield <= shieldRadius + 0.05) {
+              this.shieldBlockUntil[defenderId] = Math.max(
+                this.shieldBlockUntil[defenderId] ?? -1,
+                this.simTime + 0.14,
+              );
+              break;
+            }
+          }
+
+          const rArm = subVec3(hit.bladePoint, wTransform.position);
+          const weaponVelAtContact = addVec3(
+            wTransform.linvel,
+            crossVec3(wTransform.angvel, rArm),
+          );
+          const targetVel = limbBody.linvel();
+          const relV = subVec3(weaponVelAtContact, targetVel);
+          const inward = dotVec3(relV, {
+            x: -hit.contactNormal.x,
+            y: -hit.contactNormal.y,
+            z: -hit.contactNormal.z,
+          });
+          if (inward <= 1.8) continue;
+
+          const estImpulse = Math.max(1.5, attackerWeapon.weaponTotalMass * inward * 0.85);
+          const resolved = this.resolveWeaponLimbImpact({
+            attackerId,
+            defenderId,
+            weaponKind,
+            bodyPart,
+            limbBody,
+            weaponBody: wBody,
+            weaponVelAtContact,
+            targetVel,
+            liveWeaponVelAtContact: weaponVelAtContact,
+            liveTargetVel: targetVel,
+            contactRefPos: hit.bladePoint,
+            rawNormal: hit.contactNormal,
+            impulse: estImpulse,
+            totalForce: {
+              x: -hit.contactNormal.x * estImpulse * this.physicsHz,
+              y: -hit.contactNormal.y * estImpulse * this.physicsHz,
+              z: -hit.contactNormal.z * estImpulse * this.physicsHz,
+            },
+            isPrimaryWeaponContact: true,
+          });
+          if (resolved && resolved.length > 0) {
+            stepEvents.push(...resolved);
+            break;
+          }
+        }
+      }
+    }
   }
 
   private emitTraumaEvents(
@@ -3718,10 +4405,8 @@ export class CombatWorld {
           isTrippable: wRig.disarmed,
         });
       }
-      if (wRig.shieldBody) {
-        const t = wRig.shieldBody.translation();
-        const r = wRig.shieldBody.rotation();
-        const v = wRig.shieldBody.linvel();
+      const sTransform = getShieldWorldTransform(wRig);
+      if (sTransform) {
         bodies.push({
           id: `${fighterId}_weapon_shield`,
           kind: 'weapon_shield',
@@ -3729,9 +4414,10 @@ export class CombatWorld {
           team: rig.team,
           slotIndex: rig.slotIndex,
           weaponPreset: wRig.spec.id,
-          position: { x: t.x, y: t.y, z: t.z },
-          rotation: { x: r.x, y: r.y, z: r.z, w: r.w },
-          linvel: { x: v.x, y: v.y, z: v.z },
+          position: { ...sTransform.position },
+          rotation: { ...sTransform.rotation },
+          linvel: { ...sTransform.linvel },
+          angvel: { ...sTransform.angvel },
           radius: wRig.spec.shieldRadius,
         });
       }

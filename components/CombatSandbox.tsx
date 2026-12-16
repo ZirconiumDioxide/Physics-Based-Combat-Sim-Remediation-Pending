@@ -1111,8 +1111,8 @@ export function CombatSandbox() {
     const r = getRuleset(id);
     setControls((prev) => {
       const nextArena = r.defaultArena;
-      const nextRed = r.forceUnarmed ? 'unarmed' : r.defaultLoadout;
-      const nextBlue = r.forceUnarmed ? 'unarmed' : r.defaultLoadout;
+      const nextRed = r.defaultLoadout;
+      const nextBlue = r.defaultLoadout;
       worldRef.current?.setAutoResetOnBoutEnd(true);
       worldRef.current?.reconfigure(
         {

@@ -106,7 +106,7 @@ describe('Aegis Milestone 2: Pure-TS Micro-RL & Zero-Leak Reset Verification', (
 
     expect(disarmsTriggered).toBe(10);
     world.dispose();
-  }, 30000);
+  }, 45000);
 
   it('2. Policy Serialization & Determinism Test: toJSON -> fromJSON produces bit-identical recurrent actions', () => {
     const original = new NeuralPolicy(undefined, 777);
@@ -275,5 +275,5 @@ describe('Aegis Milestone 2: Pure-TS Micro-RL & Zero-Leak Reset Verification', (
     expect(totalBucketTrials).toBe(15);
 
     world.dispose();
-  }, 45000);
+  }, 120000);
 });

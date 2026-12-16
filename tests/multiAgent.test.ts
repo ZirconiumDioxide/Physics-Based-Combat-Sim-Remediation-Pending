@@ -22,7 +22,8 @@ import { RunningMeanStd } from '../src/rl/v2/normalizer';
 import { RL2PolicyController } from '../src/rl/v2/policyController';
 import { getArena } from '../src/sim/arenas';
 import { ScriptedFighterController } from '../src/sim/controllers';
-import { distXZ } from '../src/sim/math';
+import { poseArmChainFK } from '../src/sim/humanoid';
+import { distXZ, quatFromEulerXYZ } from '../src/sim/math';
 import type { Action, AgentController, CombatEvent, MatchFormat, Observation } from '../src/sim/types';
 import { CombatWorld, PHYSICS_HZ } from '../src/sim/world';
 
@@ -146,10 +147,15 @@ describe('Milestone 4.3-Core: Multi-Fighter Rooms, Friendly Fire, Trippable Debr
           pelvisHeightOffset: 0,
           torsoLeanPitch: 0,
           torsoTwistYaw: 0,
-          jointTargets: {},
+          jointTargets: {
+            shoulderR: { eulerXYZ: { x: 0.12, y: 0, z: -0.18 } },
+            elbowR: { eulerXYZ: { x: -0.15, y: 0, z: 0 } },
+            shoulderL: { eulerXYZ: { x: 0.12, y: 0, z: 0.18 } },
+            elbowL: { eulerXYZ: { x: -0.15, y: 0, z: 0 } },
+          },
           isAttacking: false,
           attackPhase: 'idle',
-          guardPose: 'high_guard',
+          guardPose: 'alber',
           intentLabel: 'Idle',
         };
       },
@@ -166,29 +172,31 @@ describe('Milestone 4.3-Core: Multi-Fighter Rooms, Friendly Fire, Trippable Debr
               ally.worldPelvisPos.z - obs.proprio.pelvisPos.z,
             )
           : obs.proprio.facingYaw;
-        const cycleT = obs.timestamp % 0.55;
-        const isWindup = cycleT < 0.22;
+        const cycleT = obs.timestamp % 0.65;
+        const isWindup = cycleT < 0.28;
         const phase = isWindup ? 'windup' : 'active';
         return {
           moveVelocityXZ: { x: Math.sin(yaw) * 1.4, y: 0, z: Math.cos(yaw) * 1.4 },
           facingYaw: yaw,
           pelvisHeightOffset: isWindup ? 0 : -0.05,
           torsoLeanPitch: isWindup ? -0.06 : 0.22,
-          torsoTwistYaw: isWindup ? -0.24 : 0.32,
+          torsoTwistYaw: isWindup ? -0.25 : 0.28,
           jointTargets: isWindup
             ? {
-                shoulderR: { eulerXYZ: { x: -1.72, y: 0.46, z: 0.36 }, stiffness: 220 },
-                elbowR: { eulerXYZ: { x: -1.25, y: 0, z: 0 }, stiffness: 155 },
-                wristR: { eulerXYZ: { x: 0.15, y: 0, z: 0.04 }, stiffness: 120 },
+                shoulderR: { eulerXYZ: { x: -1.95, y: 0.15, z: -0.25 }, stiffness: 240 },
+                elbowR: { eulerXYZ: { x: -1.15, y: 0, z: 0 }, stiffness: 180 },
+                wristR: { eulerXYZ: { x: -0.25, y: 0, z: 0 }, stiffness: 140 },
               }
             : {
-                shoulderR: { eulerXYZ: { x: -0.78, y: 0.58, z: 0.42 }, stiffness: 295, damping: 14 },
-                elbowR: { eulerXYZ: { x: -0.96, y: 0, z: 0 }, stiffness: 210, damping: 10 },
-                wristR: { eulerXYZ: { x: 0.55, y: 0, z: 0.04 }, stiffness: 160, damping: 8 },
+                shoulderR: { eulerXYZ: { x: -0.55, y: 0.18, z: 0.08 }, stiffness: 310, damping: 14 },
+                elbowR: { eulerXYZ: { x: -0.35, y: 0, z: 0 }, stiffness: 220, damping: 10 },
+                wristR: { eulerXYZ: { x: 0.5, y: 0, z: 0 }, stiffness: 165, damping: 8 },
               },
+          wristPitch: isWindup ? -0.25 : 0.5,
+          wristRoll: 0,
           isAttacking: true,
           attackPhase: phase,
-          guardPose: 'high_guard',
+          guardPose: 'vom_tag',
           intentLabel: 'Ally Overhead',
         };
       },
@@ -224,9 +232,11 @@ describe('Milestone 4.3-Core: Multi-Fighter Rooms, Friendly Fire, Trippable Debr
       world.setAutoResetOnBoutEnd(false);
 
       // Position Blue #2 directly 1.15m in front of Blue #1 (along Blue #1's actual facingYaw)
-      // so Blue #1's overhead longsword cut connects squarely into teammate Blue #2!
+      // with lowered passive arms so Blue #1's overhead longsword cut connects squarely into teammate Blue #2!
       const b1Rig = world.getFighterRig('blue');
       const b2Rig = world.getFighterRig('blue_2');
+      poseArmChainFK(b2Rig, 'left', quatFromEulerXYZ(0.12, 0, 0.18), -0.15);
+      poseArmChainFK(b2Rig, 'right', quatFromEulerXYZ(0.12, 0, -0.18), -0.15);
       const b1Pos = b1Rig.parts.pelvis.translation();
       const b2Pos = b2Rig.parts.pelvis.translation();
       const targetX = b1Pos.x + Math.sin(b1Rig.facingYaw) * 1.15;
@@ -261,7 +271,7 @@ describe('Milestone 4.3-Core: Multi-Fighter Rooms, Friendly Fire, Trippable Debr
     };
 
     const ffOn = await runFriendlyFireTrial(true);
-    const ffEvents = ffOn.events.filter((e) => e.type === 'FRIENDLY_FIRE');
+    const ffEvents = ffOn.events.filter((e) => e.type === 'FRIENDLY_FIRE' && e.damage > 0);
     expect(ffEvents.length).toBeGreaterThanOrEqual(1);
     expect(ffEvents[0].attacker).toBe('blue');
     expect(ffEvents[0].defender).toBe('blue_2');

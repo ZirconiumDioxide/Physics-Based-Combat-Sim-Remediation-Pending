@@ -39,7 +39,7 @@ import type {
 } from '../src/rl/v2/dppoTrainer';
 import type { MorphologyHistoryPoint } from '../src/rl/v2/pbtManager';
 import { getArena } from '../src/sim/arenas';
-import { WEAPON_LIST } from '../src/sim/equipment';
+import { isUnarmedPreset, WEAPON_LIST } from '../src/sim/equipment';
 import { computeMorphologyMetrics } from '../src/sim/morphology';
 import type { RulesetId, WeaponPresetId } from '../src/sim/types';
 import {
@@ -676,14 +676,25 @@ export function TrainingPanel({
               </label>
               <select
                 id="select-train-loadout"
-                value={isUnarmedForced ? 'unarmed' : activeLoadout}
-                disabled={isUnarmedForced}
+                value={
+                  isUnarmedForced
+                    ? isUnarmedPreset(activeLoadout)
+                      ? activeLoadout === 'unarmed'
+                        ? 'unarmed_bare'
+                        : activeLoadout
+                      : 'boxing_gloves'
+                    : activeLoadout
+                }
                 onChange={(e) =>
                   onChangeTrainingLoadout(e.target.value as WeaponPresetId)
                 }
-                className="h-8 rounded border border-white/12 bg-[#12161d] px-2 text-xs text-slate-100 disabled:opacity-50 focus:border-amber-500 focus:outline-none"
+                className="h-8 rounded border border-white/12 bg-[#12161d] px-2 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
               >
-                {WEAPON_LIST.map((w) => (
+                {WEAPON_LIST.filter(
+                  (w) =>
+                    w.id !== 'unarmed' &&
+                    (!isUnarmedForced || isUnarmedPreset(w.id)),
+                ).map((w) => (
                   <option key={w.id} value={w.id}>
                     {WEAPON_UI_LABELS[w.id]?.label ?? w.label}
                   </option>

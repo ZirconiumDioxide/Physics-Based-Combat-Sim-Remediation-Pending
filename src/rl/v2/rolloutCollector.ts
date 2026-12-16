@@ -472,8 +472,8 @@ export function collectRL2RolloutBatch(params: {
         d < 2.6 &&
         neutralHandPositions.length < 48
       ) {
-        const torsoPos = redRig.parts.torso.translation();
-        const torsoRot = redRig.parts.torso.rotation();
+        const torsoPos = redRig.parts.chest.translation();
+        const torsoRot = redRig.parts.chest.rotation();
         const handPos = redRig.parts.handR.translation();
         const relWorld = subVec3(handPos, torsoPos);
         const relLocal = rotateVec3ByQuat(relWorld, quatConjugate(torsoRot));

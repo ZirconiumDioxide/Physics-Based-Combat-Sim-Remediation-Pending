@@ -247,11 +247,14 @@ export const ARENAS: Record<ArenaId, ArenaConfig> = {
     id: 'courtyard_ambush',
     name: 'Courtyard Ambush',
     description:
-      '10m × 10m stone courtyard with 2 pillars, a knockable trestle table, 2 oak barrels, and 5 trippable cobblestones along approach lanes.',
+      '10m × 10m stone-walled courtyard with a 1.8m west escape doorway, 2 pillars, a knockable 4-legged table, 2 oak barrels, and 5 trippable cobblestones.',
     floorY: 0,
     playableHalfWidth: 5.0,
     playableHalfDepth: 5.0,
     spawnDistance: 2.35,
+    escapeExits: [
+      { id: 'west_courtyard_doorway', position: { x: -5.0, y: 0, z: 0 }, width: 1.8 },
+    ],
     staticBoxes: [
       {
         id: 'duel_floor',
@@ -276,6 +279,47 @@ export const ARENAS: Record<ArenaId, ArenaConfig> = {
         halfExtents: { x: 0.36, y: 1.45, z: 0.36 },
         friction: 0.72,
         restitution: 0.12,
+      },
+      // Enclosing 2.4 m tall stone perimeter walls leaving a 1.8 m west Escape Doorway (z in [-0.9, +0.9])
+      {
+        id: 'courtyard_wall_east',
+        kind: 'wall',
+        position: { x: 5.15, y: 1.2, z: 0 },
+        halfExtents: { x: 0.15, y: 1.2, z: 5.3 },
+        friction: 0.75,
+        restitution: 0.1,
+      },
+      {
+        id: 'courtyard_wall_north',
+        kind: 'wall',
+        position: { x: 0, y: 1.2, z: -5.15 },
+        halfExtents: { x: 5.0, y: 1.2, z: 0.15 },
+        friction: 0.75,
+        restitution: 0.1,
+      },
+      {
+        id: 'courtyard_wall_south',
+        kind: 'wall',
+        position: { x: 0, y: 1.2, z: 5.15 },
+        halfExtents: { x: 5.0, y: 1.2, z: 0.15 },
+        friction: 0.75,
+        restitution: 0.1,
+      },
+      {
+        id: 'courtyard_wall_west_n',
+        kind: 'wall',
+        position: { x: -5.15, y: 1.2, z: -3.1 },
+        halfExtents: { x: 0.15, y: 1.2, z: 2.2 },
+        friction: 0.75,
+        restitution: 0.1,
+      },
+      {
+        id: 'courtyard_wall_west_s',
+        kind: 'wall',
+        position: { x: -5.15, y: 1.2, z: 3.1 },
+        halfExtents: { x: 0.15, y: 1.2, z: 2.2 },
+        friction: 0.75,
+        restitution: 0.1,
       },
     ],
     dynamicProps: [
@@ -372,11 +416,15 @@ export function getArena(id: ArenaId): ArenaConfig {
 }
 
 /**
- * Analytical ground height query at world (x, z) for fast heightmap sampling and grounding.
+ * Analytical walkable ground height query at world (x, z) — excludes pillars and enclosing walls
+ * so vertical obstacles never corrupt foot-plant or pelvis height targets.
  */
 export function sampleArenaHeightAt(arena: ArenaConfig, x: number, z: number): number {
   let maxY = -10;
   for (const box of arena.staticBoxes) {
+    if (box.kind !== 'floor' && box.kind !== 'platform' && box.kind !== 'step') {
+      continue;
+    }
     const minX = box.position.x - box.halfExtents.x;
     const maxX = box.position.x + box.halfExtents.x;
     const minZ = box.position.z - box.halfExtents.z;

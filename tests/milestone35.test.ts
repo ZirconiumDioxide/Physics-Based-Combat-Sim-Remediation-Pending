@@ -266,8 +266,8 @@ describe('Milestone 3.5 Audit & Physics Polish Verification', () => {
       expect(subDisarm).toBe(false);
       expect(wRig.disarmed).toBe(false);
 
-      // Real external collision impulse exceeding effective (1.9x 2H) threshold MUST disarm
-      const realDisarm = world.injectWeaponExternalImpulse('red', 19.0);
+      // Real external collision impulse exceeding effective (1.9x 2H) threshold MUST disarm instantaneously
+      const realDisarm = world.injectWeaponExternalImpulse('red', 25.0);
       expect(realDisarm).toBe(true);
       expect(wRig.disarmed).toBe(true);
       expect(wRig.attachedToHand).toBe(false);
@@ -341,17 +341,17 @@ describe('Milestone 3.5 Audit & Physics Polish Verification', () => {
     }
   });
 
-  it('Test 4: weighted flanged mace penetrates heavy plate armor in hema_harnischfechten', async () => {
+  it('Test 4: weighted flanged mace disrupts balance and delivers severe head-G shock against plate armor in hema_harnischfechten', async () => {
     const maceSpec = getWeaponSpec('mace');
     expect(maceSpec.mass).toBeCloseTo(1.5, 2);
     expect(maceSpec.bladeLength + maceSpec.hiltLength).toBeCloseTo(0.72, 2);
     expect(maceSpec.isBluntWeapon).toBe(true);
-    expect(maceSpec.armorPenetration).toBeGreaterThanOrEqual(0.8);
+    expect(maceSpec.armorPenetration ?? 0).toBeLessThan(0.5);
 
     const armoredRuleset = getRuleset('hema_harnischfechten');
-    const plateArmorRating = armoredRuleset.armorMap.torso ?? 0.9;
+    const plateArmorRating = armoredRuleset.armorMap.chest ?? 0.91;
 
-    // 1. Compare edge-aligned sword cut vs heavy flanged mace strike against 90% torso plate
+    // 1. Compare edge-aligned sword cut vs heavy flanged mace strike against full-plate chest & helmet
     const swordVsPlate = evaluateCombatHit({
       weaponRotation: { x: 0, y: 0, z: 0, w: 1 },
       weaponVelocityAtContact: { x: 0, y: 0, z: 7.2 },
@@ -359,9 +359,10 @@ describe('Milestone 3.5 Audit & Physics Polish Verification', () => {
       contactNormal: { x: 0, y: 0, z: -1 },
       contactImpulse: 12.5,
       isBladed: true,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.0,
       armorRating: plateArmorRating,
+      armorMaterial: armoredRuleset.armorMaterialMap?.chest,
       ruleset: armoredRuleset,
     });
 
@@ -374,10 +375,28 @@ describe('Milestone 3.5 Audit & Physics Polish Verification', () => {
       isBladed: false,
       isMaceHead: true,
       armorPenetration: maceSpec.armorPenetration,
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       partDamageMultiplier: 1.0,
       armorRating: plateArmorRating,
+      armorMaterial: armoredRuleset.armorMaterialMap?.chest,
       ruleset: armoredRuleset,
+    });
+
+    const maceVsHelmet = evaluateCombatHit({
+      weaponRotation: { x: 0, y: 0, z: 0, w: 1 },
+      weaponVelocityAtContact: { x: 0, y: 0, z: 8.5 },
+      targetVelocityAtContact: { x: 0, y: 0, z: 0 },
+      contactNormal: { x: 0, y: 0, z: -1 },
+      contactImpulse: 22.0,
+      isBladed: false,
+      isMaceHead: true,
+      armorPenetration: maceSpec.armorPenetration,
+      bodyPart: 'head',
+      partDamageMultiplier: 1.4,
+      armorRating: armoredRuleset.armorMap.head ?? 0.91,
+      armorMaterial: armoredRuleset.armorMaterialMap?.head,
+      ruleset: armoredRuleset,
+      headMassKg: 4.8,
     });
 
     expect(swordVsPlate.hitType).toBe('ARMOR_DEFLECT');
@@ -385,10 +404,11 @@ describe('Milestone 3.5 Audit & Physics Polish Verification', () => {
 
     expect(maceVsPlate.hitType).toBe('BLUNT');
     expect(maceVsPlate.label).toContain('MACE CRUSH');
-    expect(maceVsPlate.damage).toBeGreaterThan(22);
-    expect(maceVsPlate.damage).toBeGreaterThan(swordVsPlate.damage * 4);
+    expect(maceVsPlate.damage).toBeGreaterThan(8);
     expect(maceVsPlate.staggerDuration).toBeGreaterThanOrEqual(0.45);
     expect(maceVsPlate.isScoringHit).toBe(true);
+    expect(maceVsHelmet.headG).toBeGreaterThan(40);
+    expect(maceVsHelmet.headRotAccelRadS2).toBeGreaterThan(3000);
 
     // 2. Verify live headless CombatWorld simulation with mace in hema_harnischfechten
     const world = await CombatWorld.create({

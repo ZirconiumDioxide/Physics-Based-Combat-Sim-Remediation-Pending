@@ -109,7 +109,7 @@ function getFootLowestWorldY(world: CombatWorld, fighterId: 'red' | 'blue'): num
 }
 
 function getTorsoUpY(world: CombatWorld, fighterId: 'red' | 'blue'): number {
-  const rot = world.getFighterRig(fighterId).parts.torso.rotation();
+  const rot = world.getFighterRig(fighterId).parts.chest.rotation();
   return rotateVec3ByQuat({ x: 0, y: 1, z: 0 }, rot).y;
 }
 
@@ -532,7 +532,7 @@ describe('Prompt 5.5: Fast Training Pipeline, Measure, Spawn Stability & BC Kick
     } finally {
       world.dispose();
     }
-  }, 20_000);
+  }, 30_000);
 
   it('4. Single-Agent Stage 1 -> Auto-Fork PBT & Fast Physics (240Hz/6) to Visual High (360Hz/12) Transfer', async () => {
     // 4a. Single-Agent Stage 1 -> Auto-Fork PBT

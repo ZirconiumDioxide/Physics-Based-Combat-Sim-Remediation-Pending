@@ -240,7 +240,7 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     expect(worldB.getFighterRig('blue').yielded).toBe(true);
 
     const { events: strikeYieldEvents } = worldB.applyDirectTrauma('blue', {
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       hitType: 'CUT',
       damage: 18,
       impulse: 24,
@@ -286,7 +286,7 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     expect(worldC.getFighterRig('blue').yielded).toBe(true);
 
     const { events: execEvents } = worldC.applyDirectTrauma('blue', {
-      bodyPart: 'torso',
+      bodyPart: 'chest',
       hitType: 'CUT',
       damage: 24,
       impulse: 30,

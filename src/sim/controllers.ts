@@ -1,6 +1,6 @@
 // Clean AgentController interface, ScriptedFighterController (HEMA/Boxing), and ManualTestRigController
 
-import { getWeaponSpec } from './equipment';
+import { getWeaponSpec, isUnarmedPreset } from './equipment';
 import { clamp, distXZ } from './math';
 import type {
   Action,
@@ -34,9 +34,9 @@ function makeGuardJoints(
     };
   }
 
-  // Dedicated Spear / Polearm two-handed outside-flank guard postures:
-  // Rear right hand held at right rib height with +Y tip angle so rear shaft butt sweeps outward
-  // clear of the right ribcage while the forward offhand grip stays comfortably inside handL's IK reach!
+  // Dedicated Spear / Polearm two-handed outside-flank guard postures calibrated for 0.65 m grip spacing:
+  // Rear right hand held outside right hip/ribs so rear haft sweeps clear while +0.65m grip sits
+  // comfortably inside handL's IK reach.
   if (isPolearm) {
     const leftIdle: JointTarget = { eulerXYZ: { x: -1.08, y: -0.34, z: 0.12 } };
     const leftElbow: JointTarget = { eulerXYZ: { x: -0.52, y: 0, z: 0 } };
@@ -46,9 +46,9 @@ function makeGuardJoints(
       case 'ochs':
         // High outside-flank spear point aimed at opponent head/upper chest
         return {
-          shoulderR: { eulerXYZ: { x: 0.74, y: 0.18, z: -0.26 } },
-          elbowR: { eulerXYZ: { x: -2.06, y: 0, z: 0 } },
-          wristR: { eulerXYZ: { x: 0.34, y: 0.16, z: 0 } },
+          shoulderR: { eulerXYZ: { x: 0.24, y: 0.32, z: -0.18 } },
+          elbowR: { eulerXYZ: { x: -1.80, y: 0, z: 0 } },
+          wristR: { eulerXYZ: { x: 0.14, y: 0.26, z: 0 } },
           shoulderL: leftIdle,
           elbowL: leftElbow,
           wristL: wristLZero,
@@ -56,9 +56,9 @@ function makeGuardJoints(
       case 'alber':
         // Low outside-flank spear point guarding knee/belly line
         return {
-          shoulderR: { eulerXYZ: { x: 0.92, y: 0.16, z: -0.24 } },
-          elbowR: { eulerXYZ: { x: -1.94, y: 0, z: 0 } },
-          wristR: { eulerXYZ: { x: 0.44, y: 0.16, z: 0 } },
+          shoulderR: { eulerXYZ: { x: 0.44, y: 0.32, z: -0.16 } },
+          elbowR: { eulerXYZ: { x: -1.72, y: 0, z: 0 } },
+          wristR: { eulerXYZ: { x: 0.28, y: 0.26, z: 0 } },
           shoulderL: leftIdle,
           elbowL: leftElbow,
           wristL: wristLZero,
@@ -66,20 +66,20 @@ function makeGuardJoints(
       case 'parry_high':
         // Strong angled shaft deflection held clear outside right chest line
         return {
-          shoulderR: { eulerXYZ: { x: 0.70, y: 0.20, z: -0.24 }, stiffness: 220 },
-          elbowR: { eulerXYZ: { x: -2.04, y: 0, z: 0 }, stiffness: 170 },
-          wristR: { eulerXYZ: { x: 0.36, y: 0.18, z: 0.10 }, stiffness: 135 },
+          shoulderR: { eulerXYZ: { x: 0.22, y: 0.34, z: -0.18 }, stiffness: 220 },
+          elbowR: { eulerXYZ: { x: -1.76, y: 0, z: 0 }, stiffness: 170 },
+          wristR: { eulerXYZ: { x: 0.18, y: 0.26, z: 0.1 }, stiffness: 135 },
           shoulderL: leftIdle,
           elbowL: leftElbow,
           wristL: wristLZero,
         };
       case 'pflug':
       default:
-        // Classic horizontal outside-flank spear guard: rear butt clear outside right hip, tip aimed forward
+        // Classic horizontal outside-flank spear guard matching world.ts Frame-0 pose
         return {
-          shoulderR: { eulerXYZ: { x: 0.88, y: 0.18, z: -0.26 } },
-          elbowR: { eulerXYZ: { x: -2.08, y: 0, z: 0 } },
-          wristR: { eulerXYZ: { x: 0.36, y: 0.16, z: 0 } },
+          shoulderR: { eulerXYZ: { x: 0.35, y: 0.34, z: -0.18 } },
+          elbowR: { eulerXYZ: { x: -1.78, y: 0, z: 0 } },
+          wristR: { eulerXYZ: { x: 0.20, y: 0.26, z: 0 } },
           shoulderL: leftIdle,
           elbowL: leftElbow,
           wristL: wristLZero,
@@ -211,15 +211,15 @@ function buildAttackPose(
     if (phase === 'windup') {
       return {
         joints: {
-          // Coil rear right hand back outside right hip while keeping shaft aimed forward clear of torso
-          shoulderR: { eulerXYZ: { x: 0.92, y: 0.16, z: -0.32 }, stiffness: 210 },
-          elbowR: { eulerXYZ: { x: -2.02, y: 0, z: 0 }, stiffness: 165 },
-          wristR: { eulerXYZ: { x: 0.64, y: 0.16, z: 0 }, stiffness: 145 },
+          // Coil rear right hand back outside right hip while keeping +0.65m grip inside handL reach
+          shoulderR: { eulerXYZ: { x: 0.54, y: 0.28, z: -0.24 }, stiffness: 210 },
+          elbowR: { eulerXYZ: { x: -1.86, y: 0, z: 0 }, stiffness: 165 },
+          wristR: { eulerXYZ: { x: 0.36, y: 0.24, z: 0 }, stiffness: 145 },
           shoulderL: shieldL,
           elbowL: shieldElbowL,
         },
         torsoLeanPitch: 0.04,
-        torsoTwistYaw: -0.42,
+        torsoTwistYaw: -0.44,
         lungeSpeed: 0.5,
         label: kind === 'thrust' ? 'Spear Coil' : 'Polearm Windup',
       };
@@ -231,18 +231,18 @@ function buildAttackPose(
           // Drive rear hand linearly forward outside the right flank with full body lunge for a crisp spear thrust
           shoulderR: {
             eulerXYZ: isSweep
-              ? { x: 0.36, y: 0.22, z: -0.26 }
-              : { x: 0.34, y: 0.18, z: -0.28 },
+              ? { x: 0.18, y: 0.32, z: -0.18 }
+              : { x: 0.16, y: 0.28, z: -0.20 },
             stiffness: 280,
             damping: 14,
           },
-          elbowR: { eulerXYZ: { x: isSweep ? -1.54 : -1.60, y: 0, z: 0 }, stiffness: 215, damping: 11 },
-          wristR: { eulerXYZ: { x: isSweep ? 0.72 : 0.76, y: 0.16, z: isSweep ? 0.12 : 0 }, stiffness: 165, damping: 9 },
+          elbowR: { eulerXYZ: { x: isSweep ? -1.48 : -1.52, y: 0, z: 0 }, stiffness: 215, damping: 11 },
+          wristR: { eulerXYZ: { x: isSweep ? 0.46 : 0.48, y: 0.24, z: isSweep ? 0.12 : 0 }, stiffness: 165, damping: 9 },
           shoulderL: shieldL,
           elbowL: shieldElbowL,
         },
         torsoLeanPitch: 0.2,
-        torsoTwistYaw: isSweep ? -0.26 : -0.32,
+        torsoTwistYaw: isSweep ? -0.34 : -0.38,
         lungeSpeed: 2.25,
         label: isSweep ? 'Spear Sweep' : 'Spear Thrust',
       };
@@ -569,10 +569,47 @@ export class ScriptedFighterController implements AgentController {
     const facingYaw = Math.atan2(dx, dz);
 
     const spec = getWeaponSpec(obs.weaponPreset);
-    const unarmed = obs.weaponPreset === 'unarmed' || !obs.proprio.weaponHeld;
+    const unarmed = isUnarmedPreset(obs.weaponPreset) || !obs.proprio.weaponHeld;
     const guards: GuardPoseId[] = unarmed
       ? ['boxing_high']
       : ['vom_tag', 'pflug', 'ochs', 'alber'];
+
+    if (obs.selfYielded) {
+      const sinY = Math.sin(facingYaw);
+      const cosY = Math.cos(facingYaw);
+      const backSpeed = dist < 3.6 ? -0.45 : -0.15;
+      return {
+        moveVelocityXZ: {
+          x: sinY * backSpeed,
+          y: 0,
+          z: cosY * backSpeed,
+        },
+        facingYaw,
+        pelvisHeightOffset: -0.05,
+        torsoLeanPitch: 0.14,
+        torsoTwistYaw: 0,
+        torsoLateralBend: 0,
+        jointTargets: this.slewLimitJoints(
+          {
+            shoulderR: { eulerXYZ: { x: -1.42, y: 0.48, z: -0.22 }, stiffness: 165, damping: 12 },
+            elbowR: { eulerXYZ: { x: -1.82, y: 0, z: 0 }, stiffness: 135, damping: 10 },
+            wristR: { eulerXYZ: { x: 0.05, y: 0, z: 0 }, stiffness: 90, damping: 8 },
+            shoulderL: { eulerXYZ: { x: -1.42, y: -0.48, z: 0.22 }, stiffness: 165, damping: 12 },
+            elbowL: { eulerXYZ: { x: -1.82, y: 0, z: 0 }, stiffness: 135, damping: 10 },
+            wristL: { eulerXYZ: { x: 0.05, y: 0, z: 0 }, stiffness: 90, damping: 8 },
+          },
+          dt,
+          6.5,
+          obs.proprio.jointAngles,
+        ),
+        wristPitch: 0.05,
+        wristRoll: 0,
+        intentLabel: 'Yielded (Cover)',
+        isAttacking: false,
+        attackPhase: 'idle',
+        guardPose: 'boxing_high',
+      };
+    }
 
     if (this.standingOnly || !obs.entities.opponentAlive) {
       const guard = guards[1] ?? guards[0];
@@ -859,7 +896,7 @@ export class ManualTestRigController implements AgentController {
     const dirX = dx / dist;
     const dirZ = dz / dist;
     const spec = getWeaponSpec(obs.weaponPreset);
-    const unarmed = obs.weaponPreset === 'unarmed' || !obs.proprio.weaponHeld;
+    const unarmed = isUnarmedPreset(obs.weaponPreset) || !obs.proprio.weaponHeld;
 
     if (this.queuedManeuver) {
       this.maneuverElapsed += dt;

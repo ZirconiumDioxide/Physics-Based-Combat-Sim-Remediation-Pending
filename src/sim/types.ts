@@ -80,7 +80,10 @@ export interface FighterSpawnSpec {
 
 export type BodyPartName =
   | 'pelvis'
-  | 'torso'
+  | 'abdomen'
+  | 'chest'
+  | 'clavicleL'
+  | 'clavicleR'
   | 'head'
   | 'upperArmL'
   | 'lowerArmL'
@@ -97,6 +100,9 @@ export type BodyPartName =
 
 export type JointName =
   | 'spine'
+  | 'thoracicSpine'
+  | 'clavicleL'
+  | 'clavicleR'
   | 'neck'
   | 'shoulderL'
   | 'elbowL'
@@ -117,7 +123,26 @@ export type WeaponPresetId =
   | 'spear'
   | 'sword_buckler'
   | 'mace'
-  | 'unarmed';
+  | 'unarmed'
+  | 'unarmed_bare'
+  | 'boxing_gloves';
+
+export type ArmorPresetId =
+  | 'unarmored'
+  | 'gambeson'
+  | 'mail'
+  | 'half_plate'
+  | 'full_plate';
+
+export interface ArmorMaterialProfile {
+  cutResist: number;
+  thrustResist: number;
+  bluntResist: number;
+  paddingFactor: number;
+  rigidity: number;
+}
+
+export type ArmorMaterialMap = Record<BodyPartName, ArmorMaterialProfile>;
 
 export type RulesetId =
   | 'hema_blossfechten'
@@ -166,6 +191,7 @@ export interface BodyConfig {
   jointStiffnessScale: number;
   jointDampingScale: number;
   armorProfile: Partial<Record<BodyPartName, number>>;
+  armorMaterialProfile?: Partial<Record<BodyPartName, ArmorMaterialProfile>>;
 }
 
 export interface WeaponSpec {
@@ -179,6 +205,8 @@ export interface WeaponSpec {
   crossguardWidth: number;
   centerOfMassY: number;
   isBladed: boolean;
+  isDoubleEdged?: boolean;
+  isPaddedGlove?: boolean;
   isBluntWeapon?: boolean;
   armorPenetration?: number;
   isTwoHanded: boolean;
@@ -202,7 +230,7 @@ export interface EquipmentConfig {
 
 export interface ArenaStaticBox {
   id: string;
-  kind: 'floor' | 'pillar' | 'step' | 'platform' | 'platform_base';
+  kind: 'floor' | 'pillar' | 'step' | 'platform' | 'platform_base' | 'wall';
   position: Vec3;
   halfExtents: Vec3;
   friction: number;
@@ -235,6 +263,7 @@ export interface ArenaConfig {
   spawnDistance: number;
   staticBoxes: ArenaStaticBox[];
   dynamicProps: ArenaDynamicProp[];
+  escapeExits?: Array<{ id: string; position: Vec3; width: number }>;
 }
 
 export type BoutPhase =
@@ -260,6 +289,8 @@ export interface Ruleset {
   defaultLoadout: WeaponPresetId;
   forceUnarmed: boolean;
   armored: boolean;
+  armorPreset?: ArmorPresetId;
+  armorMaterialMap?: ArmorMaterialMap;
   armorMap: Partial<Record<BodyPartName, number>>;
   cutLethality: number;
   thrustLethality: number;
@@ -313,6 +344,8 @@ export interface CombatEvent {
   edgeAlignment: number;
   axialAlignment: number;
   impulse: number;
+  /** Physical effective impact energy in Joules (E_k) */
+  impactEnergyJ?: number;
   /** Physical impact trauma severity (NEVER subtracted from an HP pool!) */
   damage: number;
   label: string;
@@ -331,6 +364,7 @@ export interface Action {
   pelvisHeightOffset: number;
   torsoLeanPitch: number;
   torsoTwistYaw: number;
+  torsoLateralBend?: number;
   jointTargets: Partial<Record<JointName, JointTarget>>;
   wristPitch?: number;
   wristRoll?: number;
