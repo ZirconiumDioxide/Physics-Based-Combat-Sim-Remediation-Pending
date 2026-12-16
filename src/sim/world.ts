@@ -2,7 +2,7 @@
 // blade binds, edge-alignment damage, physical disarms, afterblow/double-hit rulesets.
 
 import RAPIER from '@dimforge/rapier3d-compat';
-import { armorMaterialToScalar } from './armor';
+import { armorMaterialToScalar, type ArmorMaterialProfile } from './armor';
 import {
   computeDynamicSpawnDistance,
   computeMultiFighterSpawns,
@@ -45,6 +45,7 @@ import {
   getWeaponSpec,
   getWeaponWorldTransform,
   isForcedWeakOneHanded,
+  isHeldPrimaryWeapon,
   isPaddedGlovePreset,
   isUnarmedPreset,
   resetEquipmentInPlace,
@@ -79,16 +80,27 @@ import { ObservationBuilder } from './observations';
 import {
   addStressSpike,
   bodyPartToRegion,
+  computeAnalgesiaStaggerMultiplier,
   computeEffectiveReactionDelayMs,
   computeHeadShockFromImpact,
+  HEMORRHAGIC_COLLAPSE_FRACTION,
+  HEMORRHAGIC_DEATH_FRACTION,
   isPhysiologicallyIncapacitated,
   stepPhysiology,
   summarizeWounds,
   toPhysiologySnapshot,
+  type EraMedicalTech,
   type TraumaOutcome,
   type WoundSummary,
 } from './physiology';
 import { getRuleset } from './rulesets';
+import {
+  evaluateSocialFallout,
+  getNormativeCode,
+  type EncounterWitness,
+  type SocialActType,
+  type SocialFalloutResult,
+} from './socialModel';
 import type {
   Action,
   AgentController,
@@ -99,6 +111,7 @@ import type {
   BodyTransformSnapshot,
   BoutPhase,
   CombatEvent,
+  CombatStatus,
   FighterId,
   FighterSpawnSpec,
   FighterStatusSnapshot,
@@ -106,6 +119,7 @@ import type {
   HitType,
   ManualManeuverId,
   MatchFormat,
+  ObservableSocialCues,
   Observation,
   Ruleset,
   SimConfig,
@@ -227,6 +241,7 @@ export class CombatWorld {
   private clinchStalematePulseTimer = 0;
   private clinchPenaltyPending = new Set<FighterId>();
   private autoResetOnBoutEnd = true;
+  private witnesses: EncounterWitness[] = [];
 
   private constructor(
     rapier: typeof RAPIER,
@@ -568,6 +583,7 @@ export class CombatWorld {
     this.pendingPostYield = null;
     this.resolvedLedgers = {};
     this.lastWinnerTeam = null;
+    this.witnesses = (this.config.witnesses ?? []).map((w) => ({ ...w }));
     this.boutPhase = 'ACTIVE';
     this.boutBannerText = 'ACTIVE BOUT';
     this.boutEndResetTimer = 0;
@@ -652,7 +668,10 @@ export class CombatWorld {
       );
       rig.initialConflictLevel = resolvedLevel;
       rig.allowEscalation = spec?.allowEscalation ?? this.config.allowEscalation ?? false;
-      resetHumanoidInPlace(rig, sp.position, sp.yaw);
+      resetHumanoidInPlace(rig, sp.position, sp.yaw, {
+        encounterThreat: this.resolveEncounterThreat(resolvedLevel),
+        warmedUp: this.config.warmedUp ?? true,
+      });
       const use2H = shouldUseTwoHands(
         getWeaponSpec(preset),
         rig.morphology,
@@ -735,6 +754,7 @@ export class CombatWorld {
       gripMode: this.config.redGripMode,
       conflictLevel: this.config.redConflictLevel,
       allowEscalation: this.config.allowEscalation,
+      socialProfile: this.config.redSocialProfile,
     };
     const blue1: FighterSpawnSpec = {
       id: 'blue',
@@ -746,6 +766,7 @@ export class CombatWorld {
       gripMode: this.config.blueGripMode,
       conflictLevel: this.config.blueConflictLevel,
       allowEscalation: this.config.allowEscalation,
+      socialProfile: this.config.blueSocialProfile,
     };
 
     if (fmt === '1v2') {
@@ -761,6 +782,7 @@ export class CombatWorld {
           gripMode: this.config.blueGripMode,
           conflictLevel: this.config.blueConflictLevel,
           allowEscalation: this.config.allowEscalation,
+          socialProfile: this.config.blueSocialProfile,
         },
       ];
     }
@@ -777,6 +799,7 @@ export class CombatWorld {
           gripMode: this.config.blueGripMode,
           conflictLevel: this.config.blueConflictLevel,
           allowEscalation: this.config.allowEscalation,
+          socialProfile: this.config.blueSocialProfile,
         },
         {
           id: 'blue_3',
@@ -787,6 +810,7 @@ export class CombatWorld {
           gripMode: this.config.blueGripMode,
           conflictLevel: this.config.blueConflictLevel,
           allowEscalation: this.config.allowEscalation,
+          socialProfile: this.config.blueSocialProfile,
         },
       ];
     }
@@ -802,6 +826,7 @@ export class CombatWorld {
           gripMode: this.config.redGripMode,
           conflictLevel: this.config.redConflictLevel,
           allowEscalation: this.config.allowEscalation,
+          socialProfile: this.config.redSocialProfile,
         },
         blue1,
         {
@@ -813,6 +838,7 @@ export class CombatWorld {
           gripMode: this.config.blueGripMode,
           conflictLevel: this.config.blueConflictLevel,
           allowEscalation: this.config.allowEscalation,
+          socialProfile: this.config.blueSocialProfile,
         },
       ];
     }
@@ -831,6 +857,27 @@ export class CombatWorld {
     const defaultLevel: ConflictLevelId =
       this.ruleset?.id === 'unarmed_boxing' ? 'combat_sport' : 'lethal';
     return resolveConflictLevelSelection(selection, defaultLevel, seed);
+  }
+
+  private resolveEncounterThreat(conflictLevel: ConflictLevelId): number {
+    if (
+      this.ruleset?.id === 'unarmed_boxing' ||
+      this.ruleset?.id === 'ring_out' ||
+      conflictLevel === 'combat_sport' ||
+      conflictLevel === 'social_fight' ||
+      conflictLevel === 'submission' ||
+      conflictLevel === 'passive_compliance'
+    ) {
+      return 0.28;
+    }
+    if (
+      conflictLevel === 'bloodlust' ||
+      conflictLevel === 'no_quarter' ||
+      conflictLevel === 'evasion_flight'
+    ) {
+      return 0.72;
+    }
+    return 0.65;
   }
 
   private getEffectiveLoadout(id: FighterId): WeaponPresetId {
@@ -870,7 +917,10 @@ export class CombatWorld {
         -1.78 + 0.12 * excessBulk,
         { x: 0.20, y: 0.26 - 0.12 * excessBulk, z: 0 },
       );
-    } else if (preset === 'longsword' && useTwoHands) {
+    } else if (
+      (preset === 'longsword' || preset === 'federschwert') &&
+      useTwoHands
+    ) {
       // Centered chest-height Pflug guard so lower grip/pommel sits cleanly in left-arm IK sweet spot (distL ~ 0.471m)
       poseArmChainFK(
         rig,
@@ -949,6 +999,7 @@ export class CombatWorld {
     this.pendingPostYield = null;
     this.resolvedLedgers = {};
     this.lastWinnerTeam = null;
+    this.witnesses = (this.config.witnesses ?? []).map((w) => ({ ...w }));
     this.boutPhase = 'ACTIVE';
     this.boutBannerText = 'ACTIVE BOUT';
     this.boutEndResetTimer = 0;
@@ -1158,6 +1209,11 @@ export class CombatWorld {
         position: { x: 0, y: this.arena.floorY, z: 0 },
         yaw: spec.team === 'red' ? Math.PI * 0.5 : -Math.PI * 0.5,
       };
+      const resolvedConflict = this.resolveFighterConflictLevel(
+        spec,
+        spec.team,
+        (this.config.seed + slotIdx * 97) >>> 0,
+      );
       const rig = spawnHumanoid(
         this.rapier,
         this.world,
@@ -1180,15 +1236,16 @@ export class CombatWorld {
           slotIndex: slotIdx,
           name: spec.name ?? String(spec.id).toUpperCase(),
         },
-      );
-      const resolvedConflict = this.resolveFighterConflictLevel(
-        spec,
-        spec.team,
-        (this.config.seed + slotIdx * 97) >>> 0,
+        {
+          encounterThreat: this.resolveEncounterThreat(resolvedConflict),
+          warmedUp: this.config.warmedUp ?? true,
+        },
       );
       rig.conflictLevel = resolvedConflict;
       rig.initialConflictLevel = resolvedConflict;
       rig.allowEscalation = spec.allowEscalation ?? this.config.allowEscalation ?? false;
+      rig.socialProfile = spec.socialProfile;
+      rig.combatStatus = 'ACTIVE';
       this.fighters[spec.id] = rig;
 
       const use2H = shouldUseTwoHands(
@@ -1286,32 +1343,51 @@ export class CombatWorld {
       hitType: HitType;
       damage: number;
       impulse: number;
+      impactEnergyJ?: number;
       armorRating?: number;
+      armorMaterial?: ArmorMaterialProfile;
       isMaceHead?: boolean;
       isSpearhead?: boolean;
       attackerId?: FighterId;
+      contactPoint?: Vec3;
+      headCenterPos?: Vec3;
+      impulseVector?: Vec3;
     },
   ): { outcome: TraumaOutcome; events: CombatEvent[] } {
     const defenderRig = this.fighters[defenderId];
     const attackerId: FighterId = params.attackerId ?? (defenderId === 'red' ? 'blue' : 'red');
     const resolvedPart: BodyPartName =
       (params.bodyPart as string) === 'torso' ? 'chest' : params.bodyPart;
+    const armorMaterial =
+      params.armorMaterial ??
+      defenderRig.config.armorMaterialProfile?.[resolvedPart] ??
+      this.ruleset.armorMaterialMap?.[resolvedPart];
     const armorRating =
       params.armorRating ??
-      defenderRig.config.armorProfile[resolvedPart] ??
-      PART_SPECS_MAP[resolvedPart].defaultArmor;
+      (armorMaterial
+        ? armorMaterialToScalar(armorMaterial)
+        : defenderRig.config.armorProfile[resolvedPart] ??
+          PART_SPECS_MAP[resolvedPart].defaultArmor);
 
     const outcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
       bodyPart: resolvedPart,
       hitType: params.hitType,
       damage: params.damage,
       impulse: params.impulse,
+      impactEnergyJ: params.impactEnergyJ,
       armorRating,
+      armorMaterial,
       boneFragility: defenderRig.morphology.boneFragility,
       isMaceHead: params.isMaceHead,
       isSpearhead: params.isSpearhead,
       headMassKg: defenderRig.partSpecs.head.mass,
+      contactPoint: params.contactPoint,
+      headCenterPos: params.headCenterPos,
+      impulseVector: params.impulseVector,
     });
+    if (outcome.stumpShockTransferred) {
+      defenderRig.staggerTimer = Math.max(defenderRig.staggerTimer, 0.22);
+    }
 
     const limbPos = defenderRig.parts[resolvedPart].translation();
     const pos: Vec3 = { x: limbPos.x, y: limbPos.y, z: limbPos.z };
@@ -1328,88 +1404,32 @@ export class CombatWorld {
       outcome,
     );
 
-    const attackerRig = this.fighters[attackerId];
-    if (attackerRig && attackerRig.team !== defenderRig.team && params.damage > 0.5) {
-      attackerRig.damageDealtToOpponent += params.damage;
-      defenderRig.damageTakenFromOpponent += params.damage;
-      if (defenderRig.yielded) {
-        const attackerProfile = getConflictProfile(attackerRig.conflictLevel);
-        const totalForce: Vec3 = {
-          x: normal.x * params.impulse * this.physicsHz,
-          y: 0,
-          z: 0,
-        };
-        if (attackerProfile.acceptsSurrender) {
-          attackerRig.restraintViolations += 1;
-          const restEv: CombatEvent = {
-            id: ++this.eventCounter,
-            time: this.simTime,
-            type: 'RESTRAINT_VIOLATION',
-            attacker: attackerId,
-            defender: defenderId,
-            bodyPart: params.bodyPart,
-            position: pos,
-            normal,
-            forceVector: totalForce,
-            impactSpeed: Math.max(4, params.impulse * 0.4),
-            edgeAlignment: 1,
-            axialAlignment: 1,
-            impulse: params.impulse,
-            damage: params.damage,
-            label: 'RESTRAINT VIOLATION · STRUCK YIELDED FOE',
-            heavy: true,
-          };
-          this.pushEvent(restEv);
-          events.push(restEv);
-        } else if (
-          (this.boutPhase === 'YIELDED' || this.boutPhase === 'ACTIVE') &&
-          (!this.isFighterAlive(defenderId) ||
-            defenderRig.isKnockedDown ||
-            params.damage >= 10 ||
-            defenderRig.physiology.consciousness < 0.7)
-        ) {
-          const winTeam = attackerRig.team;
-          const loseTeam = defenderRig.team;
-          this.scores[winTeam] = Number(
-            (this.scores[winTeam] + this.ruleset.cleanHitScore).toFixed(2),
-          );
-          this.scores[loseTeam] = Number(
-            (this.scores[loseTeam] - this.ruleset.cleanHitScore).toFixed(2),
-          );
-          this.pendingPostYield = null;
-          this.boutPhase = 'SURRENDER_EXECUTED';
-          this.boutBannerText = `SURRENDER EXECUTED · ${winTeam.toUpperCase()} (${attackerProfile.shortLabel.toUpperCase()})`;
-          this.boutEndResetTimer = 2.4;
-          this.finalizeResolvedLedgers(winTeam);
-          const execEv: CombatEvent = {
-            id: ++this.eventCounter,
-            time: this.simTime,
-            type: 'SURRENDER_EXECUTED',
-            attacker: attackerId,
-            defender: defenderId,
-            bodyPart: params.bodyPart,
-            position: pos,
-            normal,
-            forceVector: totalForce,
-            impactSpeed: Math.max(4, params.impulse * 0.4),
-            edgeAlignment: 1,
-            axialAlignment: 1,
-            impulse: params.impulse,
-            damage: params.damage,
-            label: 'SURRENDER EXECUTED · NO QUARTER',
-            heavy: true,
-          };
-          this.pushEvent(execEv);
-          events.push(execEv);
-        }
-      }
-    }
+    events.push(
+      ...this.recordPostHitBioSocialAccounting({
+        attackerId,
+        defenderId,
+        bodyPart: resolvedPart,
+        damage: params.damage,
+        impulse: params.impulse,
+        impactSpeed: Math.max(4, params.impulse * 0.4),
+        edgeAlignment: 1,
+        axialAlignment: 1,
+        impactEnergyJ: params.impactEnergyJ,
+        hitPos: pos,
+        normalOut: normal,
+        totalForce: { x: normal.x * params.impulse * this.physicsHz, y: 0, z: 0 },
+        traumaOutcome: outcome,
+      }),
+    );
 
     return { outcome, events };
   }
 
-  public getWoundSummary(id: FighterId): WoundSummary {
-    return summarizeWounds(this.fighters[id].physiology);
+  public getWoundSummary(
+    id: FighterId,
+    eraMedicalTech: EraMedicalTech = this.config.eraMedicalTech ?? 'premodern',
+  ): WoundSummary {
+    return summarizeWounds(this.fighters[id].physiology, eraMedicalTech);
   }
 
   public getPostYieldRemaining(): number {
@@ -1430,11 +1450,14 @@ export class CombatWorld {
     winnerTeam: TeamId | null,
   ): BioEconomicLedger {
     const rig = this.fighters[id];
-    const wounds = summarizeWounds(rig.physiology);
+    const wounds = summarizeWounds(
+      rig.physiology,
+      this.config.eraMedicalTech ?? 'premodern',
+    );
     const isFatal =
       wounds.fatal ||
       rig.physiology.hemorrhagicCollapse ||
-      rig.physiology.bloodFraction < 0.5;
+      rig.physiology.bloodFraction < HEMORRHAGIC_DEATH_FRACTION;
     const won = winnerTeam !== null && rig.team === winnerTeam;
 
     let outcome: BioEconomicOutcome = 'DRAW';
@@ -1460,6 +1483,9 @@ export class CombatWorld {
       outcome = 'ESCAPED';
     }
 
+    const hasSocialContext =
+      this.witnesses.length > 0 || rig.socialProfile !== undefined;
+
     return computeBioEconomicLedger({
       conflictLevel: rig.conflictLevel,
       initialConflictLevel: rig.initialConflictLevel,
@@ -1474,6 +1500,17 @@ export class CombatWorld {
       peakHeadG: rig.physiology.peakHeadG,
       restraintViolations: rig.restraintViolations,
       opponentDealtZeroDamage: rig.damageTakenFromOpponent <= 0.5,
+      stakeValue: this.config.stakeValue,
+      ...(hasSocialContext
+        ? {
+            actorId: id,
+            actsCommitted: rig.socialActsCommitted,
+            witnesses: this.witnesses,
+            socialProfile: rig.socialProfile,
+            isFighterAliveAndConscious: (fid: FighterId) =>
+              this.isFighterAliveAndConscious(fid),
+          }
+        : {}),
     });
   }
 
@@ -1564,10 +1601,380 @@ export class CombatWorld {
     return !isPhysiologicallyIncapacitated(rig.physiology) && !this.ringedOutFighters.has(id);
   }
 
+  public isFighterAliveAndConscious(id: FighterId): boolean {
+    const rig = this.fighters[id];
+    if (!rig || !this.isFighterAlive(id)) return false;
+    return (
+      !rig.physiology.cnsKnockout &&
+      !rig.physiology.hemorrhagicCollapse &&
+      rig.physiology.consciousness >= 0.45
+    );
+  }
+
+  private syncFighterCombatStatus(rig: HumanoidRig): CombatStatus {
+    if (!this.isFighterAlive(rig.fighterId)) {
+      rig.combatStatus = this.ringedOutFighters.has(rig.fighterId)
+        ? 'RINGED_OUT'
+        : 'INCAPACITATED';
+    } else if (rig.escaped) {
+      rig.combatStatus = 'ESCAPED';
+    } else if (rig.yielded) {
+      rig.combatStatus = 'YIELDED';
+    } else {
+      rig.combatStatus = 'ACTIVE';
+    }
+    return rig.combatStatus;
+  }
+
+  public setWitnesses(witnesses: EncounterWitness[]): void {
+    this.witnesses = witnesses.map((w) => ({ ...w }));
+    this.resolvedLedgers = {};
+  }
+
+  public getSocialFallout(actorId: FighterId): SocialFalloutResult {
+    const rig = this.fighters[actorId];
+    const baseStake =
+      this.config.stakeValue ??
+      getConflictProfile(rig?.conflictLevel ?? 'lethal').prizeValue;
+    return evaluateSocialFallout({
+      actorId,
+      actsCommitted: rig ? rig.socialActsCommitted : [],
+      witnesses: this.witnesses,
+      socialProfile: rig?.socialProfile,
+      isFighterAliveAndConscious: (fid) => this.isFighterAliveAndConscious(fid),
+      stakeValue: baseStake,
+    });
+  }
+
+  private isNearWallOrCorner(rig: HumanoidRig): boolean {
+    const p = rig.parts.pelvis.translation();
+    for (const box of this.arena.staticBoxes) {
+      if (box.kind !== 'wall' && box.kind !== 'pillar') continue;
+      const dx = Math.max(0, Math.abs(p.x - box.position.x) - box.halfExtents.x);
+      const dz = Math.max(0, Math.abs(p.z - box.position.z) - box.halfExtents.z);
+      if (Math.hypot(dx, dz) <= 1.0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private triggerPerfidy(
+    attackerId: FighterId,
+    defenderId: FighterId,
+    pos: Vec3,
+  ): CombatEvent | null {
+    const attackerRig = this.fighters[attackerId];
+    if (!attackerRig || attackerRig.socialActsCommitted.includes('PERFIDY_FALSE_SURRENDER')) {
+      return null;
+    }
+    attackerRig.socialActsCommitted.push('PERFIDY_FALSE_SURRENDER');
+    const ev: CombatEvent = {
+      id: ++this.eventCounter,
+      time: this.simTime,
+      type: 'PERFIDY',
+      attacker: attackerId,
+      defender: defenderId,
+      bodyPart: 'chest',
+      position: { ...pos },
+      normal: { x: 0, y: 1, z: 0 },
+      forceVector: { x: 0, y: 0, z: 0 },
+      impactSpeed: 0,
+      edgeAlignment: 0,
+      axialAlignment: 0,
+      impulse: 0,
+      damage: 0,
+      label: `PERFIDY · FALSE SURRENDER (${attackerRig.name.toUpperCase()})`,
+      heavy: true,
+    };
+    this.pushEvent(ev);
+    return ev;
+  }
+
+  private recordPostHitBioSocialAccounting(params: {
+    attackerId: FighterId;
+    defenderId: FighterId;
+    bodyPart: BodyPartName;
+    damage: number;
+    impulse: number;
+    impactSpeed: number;
+    edgeAlignment: number;
+    axialAlignment: number;
+    impactEnergyJ?: number;
+    hitPos: Vec3;
+    normalOut: Vec3;
+    totalForce: Vec3;
+    traumaOutcome: TraumaOutcome;
+  }): CombatEvent[] {
+    const {
+      attackerId,
+      defenderId,
+      bodyPart,
+      damage,
+      impulse,
+      impactSpeed,
+      edgeAlignment,
+      axialAlignment,
+      impactEnergyJ,
+      hitPos,
+      normalOut,
+      totalForce,
+      traumaOutcome,
+    } = params;
+    const events: CombatEvent[] = [];
+    const attackerRig = this.fighters[attackerId];
+    const defenderRig = this.fighters[defenderId];
+    if (!attackerRig || !defenderRig) return events;
+
+    const isFriendlyFire = attackerRig.team === defenderRig.team;
+    if (isFriendlyFire) {
+      if (
+        damage > 2.0 &&
+        !attackerRig.socialActsCommitted.includes('FRIENDLY_FIRE_HARM')
+      ) {
+        attackerRig.socialActsCommitted.push('FRIENDLY_FIRE_HARM');
+      }
+      return events;
+    }
+
+    if (
+      attackerRig.hadPriorHonoredYield &&
+      !attackerRig.yieldViolatedByOpponent &&
+      attackerId !== defenderId
+    ) {
+      const perfEv = this.triggerPerfidy(attackerId, defenderId, hitPos);
+      if (perfEv) events.push(perfEv);
+    }
+
+    if (damage > 0.5) {
+      attackerRig.damageDealtToOpponent += damage;
+      defenderRig.damageTakenFromOpponent += damage;
+
+      const attackerProfile = getConflictProfile(attackerRig.conflictLevel);
+      const isMultiFighter = this.fighterOrder.length > 2;
+      const defWounds = summarizeWounds(
+        defenderRig.physiology,
+        this.config.eraMedicalTech ?? 'premodern',
+      );
+
+      if (defenderRig.yielded) {
+        const executed =
+          !this.isFighterAlive(defenderId) ||
+          defenderRig.physiology.cnsKnockout ||
+          defenderRig.physiology.hemorrhagicCollapse ||
+          defenderRig.physiology.structuralCollapse ||
+          defWounds.projectedMortalityRisk >= 0.7;
+
+        let escalatedOnViolation = false;
+        if (damage > 2.0) {
+          defenderRig.yieldViolatedByOpponent = true;
+          if (!executed && defenderRig.allowEscalation) {
+            const escEv = this.maybeTriggerEscalation(
+              defenderId,
+              attackerId,
+              'yield_violated',
+              hitPos,
+            );
+            if (escEv) {
+              events.push(escEv);
+              escalatedOnViolation = true;
+            }
+          }
+        }
+
+        if (attackerProfile.acceptsSurrender) {
+          attackerRig.restraintViolations += 1;
+          const act: SocialActType = executed
+            ? 'EXECUTE_YIELDED_FOE'
+            : 'EXCESS_FORCE_SUBMISSION';
+          if (!attackerRig.socialActsCommitted.includes(act)) {
+            attackerRig.socialActsCommitted.push(act);
+          }
+          const restEv: CombatEvent = {
+            id: ++this.eventCounter,
+            time: this.simTime,
+            type: 'RESTRAINT_VIOLATION',
+            attacker: attackerId,
+            defender: defenderId,
+            bodyPart,
+            position: hitPos,
+            normal: normalOut,
+            forceVector: totalForce,
+            impactSpeed,
+            edgeAlignment,
+            axialAlignment,
+            impulse,
+            impactEnergyJ,
+            damage,
+            label: 'RESTRAINT VIOLATION · STRUCK YIELDED FOE',
+            heavy: true,
+          };
+          this.pushEvent(restEv);
+          events.push(restEv);
+
+          if (!executed && damage > 2.0 && escalatedOnViolation) {
+            defenderRig.yielded = false;
+            defenderRig.yieldHoldTimer = 0;
+            defenderRig.combatStatus = 'ACTIVE';
+            if (this.pendingPostYield?.yieldedFighterId === defenderId) {
+              this.pendingPostYield = null;
+              if (this.boutPhase === 'YIELDED') {
+                this.boutPhase = 'ACTIVE';
+                this.boutBannerText = 'ACTIVE BOUT';
+              }
+            }
+          }
+        } else if (
+          executed &&
+          (this.boutPhase === 'YIELDED' || this.boutPhase === 'ACTIVE')
+        ) {
+          if (!attackerRig.socialActsCommitted.includes('EXECUTE_YIELDED_FOE')) {
+            attackerRig.socialActsCommitted.push('EXECUTE_YIELDED_FOE');
+          }
+          this.syncFighterCombatStatus(defenderRig);
+          const teamEliminated =
+            !isMultiFighter ||
+            this.getTeamActiveFighters(defenderRig.team, true).length === 0;
+          if (teamEliminated) {
+            const winTeam = attackerRig.team;
+            const loseTeam = defenderRig.team;
+            this.scores[winTeam] = Number(
+              (this.scores[winTeam] + this.ruleset.cleanHitScore).toFixed(2),
+            );
+            this.scores[loseTeam] = Number(
+              (this.scores[loseTeam] - this.ruleset.cleanHitScore).toFixed(2),
+            );
+            this.pendingPostYield = null;
+            this.boutPhase = 'SURRENDER_EXECUTED';
+            this.boutBannerText = `SURRENDER EXECUTED · ${winTeam.toUpperCase()} (${attackerProfile.shortLabel.toUpperCase()})`;
+            this.boutEndResetTimer = 2.4;
+            this.finalizeResolvedLedgers(winTeam);
+          }
+          const execEv: CombatEvent = {
+            id: ++this.eventCounter,
+            time: this.simTime,
+            type: 'SURRENDER_EXECUTED',
+            attacker: attackerId,
+            defender: defenderId,
+            bodyPart,
+            position: hitPos,
+            normal: normalOut,
+            forceVector: totalForce,
+            impactSpeed,
+            edgeAlignment,
+            axialAlignment,
+            impulse,
+            impactEnergyJ,
+            damage,
+            label: 'SURRENDER EXECUTED · NO QUARTER',
+            heavy: true,
+          };
+          this.pushEvent(execEv);
+          events.push(execEv);
+        } else if (!executed && damage > 2.0) {
+          // Struck with non-incapacitating blow by no_quarter foe -> justified self-defense revocation (zero perfidy)
+          defenderRig.yielded = false;
+          defenderRig.yieldHoldTimer = 0;
+          defenderRig.combatStatus = 'ACTIVE';
+          if (this.pendingPostYield?.yieldedFighterId === defenderId) {
+            this.pendingPostYield = null;
+            if (this.boutPhase === 'YIELDED') {
+              this.boutPhase = 'ACTIVE';
+              this.boutBannerText = 'ACTIVE BOUT';
+            }
+          }
+        }
+      } else {
+        if (
+          (!this.isFighterAlive(defenderId) ||
+            defWounds.projectedMortalityRisk >= 0.7) &&
+          (this.ruleset.id === 'bio_economic' ||
+            attackerProfile.id === 'social_fight' ||
+            attackerProfile.id === 'passive_compliance' ||
+            attackerProfile.id === 'submission')
+        ) {
+          if (!attackerRig.socialActsCommitted.includes('KILL_IN_SOCIAL_FIGHT')) {
+            attackerRig.socialActsCommitted.push('KILL_IN_SOCIAL_FIGHT');
+          }
+        }
+
+        const violatedPassive =
+          attackerProfile.id === 'passive_compliance' && damage > 2.0;
+        const violatedSocial =
+          attackerProfile.id === 'social_fight' &&
+          (traumaOutcome.fracturedNow ||
+            traumaOutcome.bleedStartedNow ||
+            traumaOutcome.criticalBleedNow);
+        const violatedSubmission =
+          attackerProfile.id === 'submission' &&
+          (traumaOutcome.criticalBleedNow || !this.isFighterAlive(defenderId));
+
+        if (violatedPassive || violatedSocial || violatedSubmission) {
+          attackerRig.restraintViolations += 1;
+          if (!attackerRig.socialActsCommitted.includes('EXCESS_FORCE_SUBMISSION')) {
+            attackerRig.socialActsCommitted.push('EXCESS_FORCE_SUBMISSION');
+          }
+          const restEv: CombatEvent = {
+            id: ++this.eventCounter,
+            time: this.simTime,
+            type: 'RESTRAINT_VIOLATION',
+            attacker: attackerId,
+            defender: defenderId,
+            bodyPart,
+            position: hitPos,
+            normal: normalOut,
+            forceVector: totalForce,
+            impactSpeed,
+            edgeAlignment,
+            axialAlignment,
+            impulse,
+            impactEnergyJ,
+            damage,
+            label: `RESTRAINT VIOLATION · ${attackerProfile.shortLabel.toUpperCase()}`,
+            heavy: true,
+          };
+          this.pushEvent(restEv);
+          events.push(restEv);
+        }
+
+        if (
+          defenderRig.allowEscalation &&
+          defenderRig.conflictLevel === 'passive_compliance' &&
+          this.isNearWallOrCorner(defenderRig)
+        ) {
+          const cornerEsc = this.maybeTriggerEscalation(
+            defenderId,
+            attackerId,
+            'cornered_assault',
+            hitPos,
+          );
+          if (cornerEsc) events.push(cornerEsc);
+        }
+      }
+
+      if (damage >= 14) {
+        const escEv = this.maybeTriggerEscalation(
+          defenderId,
+          attackerId,
+          'lethal_force',
+          hitPos,
+        );
+        if (escEv) events.push(escEv);
+      }
+    }
+
+    return events;
+  }
+
   public getNearestEnemyId(id: FighterId): FighterId {
     const selfRig = this.fighters[id];
     if (!selfRig) return id === 'red' ? 'blue' : 'red';
     const selfPos = selfRig.parts.pelvis.translation();
+    const acceptsSurrender = getConflictProfile(selfRig.conflictLevel).acceptsSurrender;
+    let bestActiveId: FighterId | null = null;
+    let bestActiveDist = Infinity;
+    let bestYieldedAliveId: FighterId | null = null;
+    let bestYieldedAliveDist = Infinity;
     let bestAliveId: FighterId | null = null;
     let bestAliveDist = Infinity;
     let bestAnyId: FighterId | null = null;
@@ -1577,24 +1984,42 @@ export class CombatWorld {
       if (otherId === id) continue;
       const otherRig = this.fighters[otherId];
       if (!otherRig || otherRig.team === selfRig.team) continue;
+      this.syncFighterCombatStatus(otherRig);
       const d = distXZ(selfPos, otherRig.parts.pelvis.translation());
       if (d < bestAnyDist) {
         bestAnyDist = d;
         bestAnyId = otherId;
       }
-      if (this.isFighterAlive(otherId) && d < bestAliveDist) {
-        bestAliveDist = d;
-        bestAliveId = otherId;
+      if (this.isFighterAlive(otherId)) {
+        if (otherRig.combatStatus === 'ACTIVE' && d < bestActiveDist) {
+          bestActiveDist = d;
+          bestActiveId = otherId;
+        } else if (otherRig.combatStatus === 'YIELDED' && d < bestYieldedAliveDist) {
+          bestYieldedAliveDist = d;
+          bestYieldedAliveId = otherId;
+        }
+        if (d < bestAliveDist) {
+          bestAliveDist = d;
+          bestAliveId = otherId;
+        }
       }
     }
 
-    return bestAliveId ?? bestAnyId ?? (selfRig.team === 'red' ? this.bluePrimaryId : this.redPrimaryId);
+    return (
+      bestActiveId ??
+      (!acceptsSurrender ? bestYieldedAliveId : null) ??
+      bestAliveId ??
+      bestAnyId ??
+      (selfRig.team === 'red' ? this.bluePrimaryId : this.redPrimaryId)
+    );
   }
 
   public getTeamActiveFighters(team: TeamId, includeKnockedDown = true): FighterId[] {
     return this.fighterOrder.filter((id) => {
       const rig = this.fighters[id];
       if (!rig || rig.team !== team) return false;
+      this.syncFighterCombatStatus(rig);
+      if (rig.combatStatus !== 'ACTIVE') return false;
       if (!this.isFighterAlive(id)) return false;
       if (!includeKnockedDown && rig.isKnockedDown) return false;
       return true;
@@ -1714,9 +2139,70 @@ export class CombatWorld {
     return [...this.recentEvents];
   }
 
+  private buildObservableSocialCues(id: FighterId): ObservableSocialCues {
+    const rig = this.fighters[id];
+    const surviving = this.witnesses.filter((w) => {
+      if (w.kind === 'combatant' && w.fighterId === id) return false;
+      if (w.kind === 'combatant' && w.fighterId !== undefined) {
+        return this.isFighterAliveAndConscious(w.fighterId);
+      }
+      return w.consciousAndAlive;
+    });
+
+    const witnessCountNorm = Math.max(0, Math.min(1, surviving.length / 4));
+    let expectedExternalSanctionScale = 0;
+    let expectedHonorPressure = 0;
+
+    if (surviving.length > 0) {
+      let credWeightSum = 0;
+      for (const w of surviving) {
+        const cred = Math.max(0, Math.min(1, w.credibility));
+        const code = getNormativeCode(w.communityId);
+        const killPenalty = Math.max(0, -(code.actValuations.KILL_IN_SOCIAL_FIGHT ?? 0));
+        const execPenalty = Math.max(0, -(code.actValuations.EXECUTE_YIELDED_FOE ?? 0));
+        const rawSanction = Math.max(
+          0,
+          Math.min(1, ((killPenalty + execPenalty * 0.5) / 350) * code.enforcementCapacity),
+        );
+        expectedExternalSanctionScale = Math.max(
+          expectedExternalSanctionScale,
+          rawSanction * cred,
+        );
+        const honorShame = Math.max(0, -(code.actValuations.YIELD_WITHOUT_INJURY ?? 0) / 100);
+        expectedHonorPressure += honorShame * cred;
+        credWeightSum += cred;
+      }
+      expectedHonorPressure = Math.max(
+        0,
+        Math.min(1, expectedHonorPressure / Math.max(1e-4, credWeightSum)),
+      );
+    } else if (rig?.socialProfile) {
+      const code = getNormativeCode(rig.socialProfile.homeCommunityId);
+      expectedHonorPressure = Math.max(
+        0,
+        Math.min(
+          1,
+          (-(code.actValuations.YIELD_WITHOUT_INJURY ?? 0) / 100) *
+            rig.socialProfile.conscienceWeight,
+        ),
+      );
+    }
+
+    return {
+      witnessCountNorm,
+      expectedExternalSanctionScale: Math.max(0, Math.min(1, expectedExternalSanctionScale)),
+      expectedHonorPressure,
+      internalConscienceWeight: Math.max(
+        0,
+        Math.min(1, rig?.socialProfile?.conscienceWeight ?? 0),
+      ),
+    };
+  }
+
   public getObservation(id: FighterId): Observation {
     const selfRig = this.fighters[id];
     const oppId = this.getNearestEnemyId(id);
+    const oppRig = this.fighters[oppId];
     const spec = this.roster.find((f) => f.id === id);
     const hasExplicitMorph =
       spec?.morphology !== undefined ||
@@ -1735,10 +2221,15 @@ export class CombatWorld {
       bioMod.acidosisDelayMs,
     );
 
-    const allFighters = this.fighterOrder.map((fid) => ({
-      rig: this.fighters[fid],
-      weapon: this.weapons[fid],
-    }));
+    const allFighters = this.fighterOrder.map((fid) => {
+      const fRig = this.fighters[fid];
+      return {
+        rig: fRig,
+        weapon: this.weapons[fid],
+        armorMaterialMap:
+          fRig?.config.armorMaterialProfile ?? this.ruleset.armorMaterialMap,
+      };
+    });
 
     const disarmedFloorWeapons: Array<{ id: string; pos: Vec3; vel: Vec3 }> = [];
     for (const fid of this.fighterOrder) {
@@ -1760,7 +2251,7 @@ export class CombatWorld {
       effectiveVisualDelayMs,
       selfRig,
       selfWeapon: this.weapons[id],
-      oppRig: this.fighters[oppId],
+      oppRig,
       oppWeapon: this.weapons[oppId],
       allFighters,
       arena: this.arena,
@@ -1775,9 +2266,16 @@ export class CombatWorld {
           pos: { x: t.x, y: t.y, z: t.z },
           vel: { x: v.x, y: v.y, z: v.z },
           isTrippable: p.spec.isTrippable,
+          halfExtents: p.spec.halfExtents,
+          radius: p.spec.radius,
         };
       }),
       disarmedFloorWeapons,
+      oppArmorMaterialMap:
+        oppRig?.config.armorMaterialProfile ?? this.ruleset.armorMaterialMap,
+      socialCues: this.buildObservableSocialCues(id),
+      worldSeed: this.config.seed,
+      stepIndex: this.stepCount,
     });
   }
 
@@ -1815,7 +2313,7 @@ export class CombatWorld {
           this.lastActions[id] = ctrl.decide(obs, controllerDt);
         }
       }
-      this.obsBuilder.decayContactForces();
+      this.obsBuilder.decayContactForces(this.simTime);
     }
 
     // 2. Apply inertia-scaled, gravity-compensated PD joint torques & grounded bipedal locomotion
@@ -1884,30 +2382,100 @@ export class CombatWorld {
         wRig.offhandGripActive = false;
       }
 
-      // Emergent Physical Surrender & Outer Disengagement Perimeter Escape
+      // Emergent Physical Surrender, Escalation, Revocable Yield & Tactical Escape
       const aliveBeforeControl = this.isFighterAlive(id);
+      this.syncFighterCombatStatus(rig);
       if (aliveBeforeControl) {
+        let activeEnemySep = Infinity;
+        for (const otherId of this.fighterOrder) {
+          const oRig = this.fighters[otherId];
+          if (!oRig || oRig.team === rig.team) continue;
+          if (!this.isFighterAlive(otherId) || oRig.combatStatus !== 'ACTIVE') continue;
+          const sep = distXZ(
+            rig.parts.pelvis.translation(),
+            oRig.parts.pelvis.translation(),
+          );
+          if (sep < activeEnemySep) activeEnemySep = sep;
+        }
+
+        // Observable-threat escalation: weapon_mismatch & optional vDeath cognitive_threat
+        if (
+          rig.allowEscalation &&
+          rig.combatStatus === 'ACTIVE' &&
+          rig.conflictLevel === 'social_fight' &&
+          isUnarmedPreset(wRig.spec.id)
+        ) {
+          const armedThreatId = this.fighterOrder.find((otherId) => {
+            const oRig = this.fighters[otherId];
+            const oWep = this.weapons[otherId];
+            if (!oRig || !oWep || oRig.team === rig.team) return false;
+            if (!this.isFighterAlive(otherId) || oRig.combatStatus !== 'ACTIVE') return false;
+            if (oWep.disarmed || oWep.spec.isTrainingSteel) return false;
+            if (!oWep.spec.isBladed && !oWep.spec.isBluntWeapon) return false;
+            const d = distXZ(
+              rig.parts.pelvis.translation(),
+              oRig.parts.pelvis.translation(),
+            );
+            return d < 2.4 || (Boolean(this.lastActions[otherId]?.isAttacking) && d < 3.4);
+          });
+          if (armedThreatId) {
+            const pPos = rig.parts.pelvis.translation();
+            const escEv = this.maybeTriggerEscalation(
+              id,
+              armedThreatId,
+              'weapon_mismatch',
+              { x: pPos.x, y: pPos.y, z: pPos.z },
+            );
+            if (escEv) stepEvents.push(escEv);
+          }
+        }
+
+        const actionForRig = this.lastActions[id];
+        const cogThresh = this.config.cognitiveEscalationThreshold;
+        if (
+          rig.allowEscalation &&
+          cogThresh !== undefined &&
+          actionForRig?.vDeathEstimate !== undefined &&
+          actionForRig.vDeathEstimate >= cogThresh
+        ) {
+          const pPos = rig.parts.pelvis.translation();
+          const escEv = this.maybeTriggerEscalation(
+            id,
+            nearestEnemyId,
+            'cognitive_threat',
+            { x: pPos.x, y: pPos.y, z: pPos.z },
+          );
+          if (escEv) stepEvents.push(escEv);
+        }
+
         const profile = getConflictProfile(rig.conflictLevel);
         const isCrippled =
           rig.physiology.regions.armR.fractured ||
           rig.physiology.regions.legL.fractured ||
           rig.physiology.regions.legR.fractured ||
-          rig.physiology.bloodFraction < 0.62;
+          rig.physiology.bloodFraction < HEMORRHAGIC_COLLAPSE_FRACTION;
         const canYieldNow =
           profile.canYield || (profile.canYieldOnlyIfCrippled && isCrippled);
-        const yieldIntent = this.lastActions[id]?.yieldIntent ?? 0;
+        const yieldIntent = actionForRig?.yieldIntent ?? 0;
 
         if (!rig.yielded && canYieldNow) {
-          const passiveAutoYield =
-            rig.conflictLevel === 'passive_compliance' && this.simTime >= 0.1;
-          if (yieldIntent > 0.72 || passiveAutoYield) {
+          if (yieldIntent > 0.72) {
             rig.yieldHoldTimer += dt;
             if (rig.yieldHoldTimer >= 0.45) {
               rig.yielded = true;
               rig.yieldHoldTimer = 0.45;
+              rig.combatStatus = 'YIELDED';
+              if (
+                rig.damageTakenFromOpponent <= 0.5 &&
+                rig.physiology.totalBloodLostMl < 5 &&
+                rig.physiology.cnsShock < 0.05 &&
+                !rig.socialActsCommitted.includes('YIELD_WITHOUT_INJURY')
+              ) {
+                rig.socialActsCommitted.push('YIELD_WITHOUT_INJURY');
+              }
               // Physically drop held primary weapon so surrender is visibly legible
               if (
-                (wRig.spec.isBladed || Boolean(wRig.spec.isBluntWeapon)) &&
+                isHeldPrimaryWeapon(wRig.spec) &&
                 !wRig.disarmed &&
                 wRig.attachedToHand
               ) {
@@ -1966,27 +2534,70 @@ export class CombatWorld {
           } else {
             rig.yieldHoldTimer = Math.max(0, rig.yieldHoldTimer - dt * 1.5);
           }
+        } else if (
+          rig.yielded &&
+          !rig.escaped &&
+          ((actionForRig?.yieldIntent !== undefined &&
+            actionForRig.yieldIntent < 0.2) ||
+            Boolean(actionForRig?.isAttacking))
+        ) {
+          // Revocable bilateral surrender (justified self-defense if struck, perfidy risk if attacking after honored yield)
+          const nearestOppAccepts = nearestEnemyRig
+            ? getConflictProfile(nearestEnemyRig.conflictLevel).acceptsSurrender
+            : true;
+          rig.yielded = false;
+          rig.yieldHoldTimer = 0;
+          rig.combatStatus = 'ACTIVE';
+          if (!rig.yieldViolatedByOpponent && nearestOppAccepts) {
+            rig.hadPriorHonoredYield = true;
+          }
+          if (this.pendingPostYield?.yieldedFighterId === id) {
+            this.pendingPostYield = null;
+            if (this.boutPhase === 'YIELDED') {
+              this.boutPhase = 'ACTIVE';
+              this.boutBannerText = 'ACTIVE BOUT';
+            }
+          }
         }
 
-        // Check outer disengagement perimeter OR explicit courtyard escape doorway
+        if (
+          !rig.yielded &&
+          rig.hadPriorHonoredYield &&
+          !rig.yieldViolatedByOpponent &&
+          actionForRig?.isAttacking
+        ) {
+          const pPos = rig.parts.pelvis.translation();
+          const perfEv = this.triggerPerfidy(id, nearestEnemyId, {
+            x: pPos.x,
+            y: pPos.y + 0.5,
+            z: pPos.z,
+          });
+          if (perfEv) stepEvents.push(perfEv);
+        }
+
+        // Armed or unarmed Tactical Retreat through Escape Doorway or outer perimeter
+        const canEscapeArmed = !this.ruleset.isSportRuleset && canYieldNow;
         if (
           !rig.escaped &&
           (this.boutPhase === 'ACTIVE' || this.boutPhase === 'YIELDED') &&
-          (rig.conflictLevel === 'evasion_flight' || (canYieldNow && rig.yielded))
+          (rig.conflictLevel === 'evasion_flight' || rig.yielded || canEscapeArmed)
         ) {
           const pPos = rig.parts.pelvis.translation();
+          const hasWalls = this.arena.staticBoxes.some((b) => b.kind === 'wall');
           const escapeHalfW = Math.max(2.2, this.arena.playableHalfWidth - 0.35);
           const escapeHalfD = Math.max(2.2, this.arena.playableHalfDepth - 0.35);
           const pastRing =
-            Math.abs(pPos.x) >= escapeHalfW || Math.abs(pPos.z) >= escapeHalfD;
+            !hasWalls &&
+            (Math.abs(pPos.x) >= escapeHalfW || Math.abs(pPos.z) >= escapeHalfD);
           const reachedEscapeDoor =
             this.arena.escapeExits?.some(
               (exit) =>
                 Math.hypot(pPos.x - exit.position.x, pPos.z - exit.position.z) <=
                 exit.width * 0.5 + 0.55,
             ) ?? false;
-          if ((pastRing || reachedEscapeDoor) && enemySep >= 1.8) {
+          if ((pastRing || reachedEscapeDoor) && activeEnemySep >= 2.0) {
             rig.escaped = true;
+            rig.combatStatus = 'ESCAPED';
             const escRingEv: CombatEvent = {
               id: ++this.eventCounter,
               time: this.simTime,
@@ -2010,19 +2621,22 @@ export class CombatWorld {
             this.pushEvent(escRingEv);
             stepEvents.push(escRingEv);
 
-            const oppTeam: TeamId = rig.team === 'red' ? 'blue' : 'red';
-            const winnerTeam: TeamId =
-              rig.conflictLevel === 'evasion_flight' ? rig.team : oppTeam;
-            const loserTeam: TeamId = winnerTeam === 'red' ? 'blue' : 'red';
-            this.scores[winnerTeam] = Number((this.scores[winnerTeam] + 1.0).toFixed(2));
-            this.scores[loserTeam] = Number((this.scores[loserTeam] - 0.5).toFixed(2));
-            this.pendingPostYield = null;
-            this.boutPhase = 'ESCAPED';
-            this.boutBannerText = reachedEscapeDoor
-              ? `${rig.name.toUpperCase()} ESCAPED COURTYARD`
-              : `${rig.name.toUpperCase()} ESCAPED PERIMETER`;
-            this.boutEndResetTimer = 2.4;
-            this.finalizeResolvedLedgers(winnerTeam);
+            const remainingOwnTeam = this.getTeamActiveFighters(rig.team, true).length;
+            if (this.fighterOrder.length <= 2 || remainingOwnTeam === 0) {
+              const oppTeam: TeamId = rig.team === 'red' ? 'blue' : 'red';
+              const winnerTeam: TeamId =
+                rig.conflictLevel === 'evasion_flight' ? rig.team : oppTeam;
+              const loserTeam: TeamId = winnerTeam === 'red' ? 'blue' : 'red';
+              this.scores[winnerTeam] = Number((this.scores[winnerTeam] + 1.0).toFixed(2));
+              this.scores[loserTeam] = Number((this.scores[loserTeam] - 0.5).toFixed(2));
+              this.pendingPostYield = null;
+              this.boutPhase = 'ESCAPED';
+              this.boutBannerText = reachedEscapeDoor
+                ? `${rig.name.toUpperCase()} ESCAPED COURTYARD`
+                : `${rig.name.toUpperCase()} ESCAPED PERIMETER`;
+              this.boutEndResetTimer = 2.4;
+              this.finalizeResolvedLedgers(winnerTeam);
+            }
           }
         }
       }
@@ -2478,18 +3092,33 @@ export class CombatWorld {
           if (this.simTime - prevTime >= 0.35) {
             this.hitCooldowns.set(pairKey, this.simTime);
             const attackerId = this.getNearestEnemyId(defenderId);
-            const headArmor = defenderRig.config.armorProfile.head ?? 0;
+            const headArmorMaterial =
+              defenderRig.config.armorMaterialProfile?.head ??
+              this.ruleset.armorMaterialMap?.head;
+            const headArmor = headArmorMaterial
+              ? armorMaterialToScalar(headArmorMaterial)
+              : (defenderRig.config.armorProfile.head ?? 0);
             const effectiveImpulse = Math.max(impulse, impactSpeed * headMassKg * 0.92);
             const bluntSeverity = Math.min(34, (impactSpeed - 2.4) * 5.2);
+            const hPos = headBody.translation();
+            const envContactPoint = {
+              x: hPos.x - normal.x * 0.1,
+              y: hPos.y - normal.y * 0.1,
+              z: hPos.z - normal.z * 0.1,
+            };
             const headKin = computeHeadShockFromImpact({
               hitType: 'BLUNT',
               impactSpeed,
               impulse: effectiveImpulse,
               damage: bluntSeverity,
               armorRating: headArmor,
+              armorMaterial: headArmorMaterial,
               boneFragility: defenderRig.morphology.boneFragility,
               isMaceHead: false,
+              isEnvironmental: true,
               headMassKg,
+              contactPoint: envContactPoint,
+              headCenterPos: hPos,
             });
             const outcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
               bodyPart: 'head',
@@ -2497,11 +3126,14 @@ export class CombatWorld {
               damage: bluntSeverity,
               impulse: effectiveImpulse,
               armorRating: headArmor,
+              armorMaterial: headArmorMaterial,
               boneFragility: defenderRig.morphology.boneFragility,
               headG: headKin.headG,
               headRotAccelRadS2: headKin.headRotAccelRadS2,
               cnsShockDelta: headKin.cnsShockDelta,
               headMassKg,
+              contactPoint: envContactPoint,
+              headCenterPos: hPos,
             });
             defenderRig.staggerTimer = Math.max(
               defenderRig.staggerTimer,
@@ -2512,7 +3144,6 @@ export class CombatWorld {
               headKin.headG >= 55 ? 0.3 : 0.55,
             );
 
-            const hPos = headBody.translation();
             const pos: Vec3 = { x: hPos.x, y: hPos.y, z: hPos.z };
             const surfaceName = envMeta.kind === 'prop' ? 'PROP' : 'FLOOR/PILLAR';
             const envHeadEv: CombatEvent = {
@@ -2803,13 +3434,17 @@ export class CombatWorld {
         z: (contact1.z + contact2.z) * 0.5,
       };
 
-      // Record immediate tactile blade contact force for both fighters (zero visual delay!)
-      this.obsBuilder.recordImmediateBladeContactForce(meta1.fighterId, totalForce);
-      this.obsBuilder.recordImmediateBladeContactForce(meta2.fighterId, {
-        x: -totalForce.x,
-        y: -totalForce.y,
-        z: -totalForce.z,
-      });
+      // Record immediate tactile blade contact force for both fighters (routed through ~70ms somatosensory buffer)
+      this.obsBuilder.recordImmediateBladeContactForce(meta1.fighterId, totalForce, this.simTime);
+      this.obsBuilder.recordImmediateBladeContactForce(
+        meta2.fighterId,
+        {
+          x: -totalForce.x,
+          y: -totalForce.y,
+          z: -totalForce.z,
+        },
+        this.simTime,
+      );
 
       const relVel = subVec3(b1.linvel(), b2.linvel());
       const speed = lenVec3(relVel);
@@ -3213,18 +3848,53 @@ export class CombatWorld {
         )
       : Math.max(0.85, weaponBody.mass() - attackerRig.partSpecs.handR.mass + 1.15);
 
+    const isPaddedGlove =
+      weaponKind === 'fist' && isPaddedGlovePreset(attackerWeapon.spec.id);
+    const isBareFist = weaponKind === 'fist' && !isPaddedGlove;
+    const relDir =
+      lenVec3(relVel) > 1e-4
+        ? normalizeVec3(relVel)
+        : { x: -normalOut.x, y: -normalOut.y, z: -normalOut.z };
+    const preImpVec = {
+      x: relDir.x * impulse,
+      y: relDir.y * impulse,
+      z: relDir.z * impulse,
+    };
+
+    let effectiveContactPoint: Vec3 = contactRefPos;
+    if (bodyPart === 'head' && isPrimaryWeaponContact) {
+      const bladeSeg = getWeaponBladeSegmentWorld(attackerWeapon);
+      if (bladeSeg) {
+        const ab = subVec3(bladeSeg.tip, bladeSeg.hilt);
+        const abLenSq = dotVec3(ab, ab);
+        if (abLenSq > 1e-6) {
+          const ap = subVec3(limbPos, bladeSeg.hilt);
+          const t = Math.max(0, Math.min(1, dotVec3(ap, ab) / abLenSq));
+          effectiveContactPoint = {
+            x: bladeSeg.hilt.x + ab.x * t,
+            y: bladeSeg.hilt.y + ab.y * t,
+            z: bladeSeg.hilt.z + ab.z * t,
+          };
+        }
+      }
+    }
+
     const evalResult = evaluateCombatHit({
       weaponRotation,
       weaponVelocityAtContact: weaponVelAtContact,
       targetVelocityAtContact: targetVel,
       contactNormal: normalOut,
       contactImpulse: impulse,
-      isBladed: isBladedContact,
+      isBladed:
+        isBladedContact &&
+        attackerWeapon.spec.isBladed &&
+        !attackerWeapon.spec.isTrainingSteel,
       isDoubleEdged: attackerWeapon.spec.isDoubleEdged,
       isSpearhead: weaponKind === 'spearhead',
       isMaceHead: isMaceHeadContact,
       armorPenetration: attackerWeapon.spec.armorPenetration,
       isShaft: weaponKind === 'shaft',
+      isTrainingSteel: attackerWeapon.spec.isTrainingSteel,
       weaponEffectiveMassKg,
       bodyPart,
       partDamageMultiplier: partSpec.damageMultiplier,
@@ -3233,6 +3903,11 @@ export class CombatWorld {
       ruleset: this.ruleset,
       boneFragility: defenderRig.morphology.boneFragility,
       headMassKg: defenderRig.partSpecs.head.mass,
+      contactPoint: effectiveContactPoint,
+      headCenterPos: limbPos,
+      impulseVector: preImpVec,
+      isPaddedGlove,
+      isBareFist,
     });
 
     if (evalResult.impactSpeed < 1.6 && evalResult.damage <= 0 && evalResult.headG < 18) {
@@ -3242,13 +3917,56 @@ export class CombatWorld {
     this.hitCooldowns.set(cooldownKey, this.simTime);
 
     // Record tactile force on attacker's blade
-    this.obsBuilder.recordImmediateBladeContactForce(attackerId, totalForce);
+    this.obsBuilder.recordImmediateBladeContactForce(attackerId, totalForce, this.simTime);
+
+    const knockDir = normalizeVec3(relVel);
+    const hitPos: Vec3 = { x: limbPos.x, y: limbPos.y, z: limbPos.z };
+    const traumaOutcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
+      bodyPart,
+      hitType: evalResult.hitType,
+      damage: evalResult.damage,
+      impulse: evalResult.impulse,
+      impactEnergyJ: evalResult.impactEnergyJ,
+      armorRating,
+      armorMaterial,
+      boneFragility: defenderRig.morphology.boneFragility,
+      isMaceHead: isMaceHeadContact,
+      isSpearhead: weaponKind === 'spearhead',
+      isPaddedGlove,
+      isBareFist,
+      headG: evalResult.headG,
+      headRotAccelRadS2: evalResult.headRotAccelRadS2,
+      cnsShockDelta: evalResult.cnsShockDelta,
+      headMassKg: defenderRig.partSpecs.head.mass,
+      contactPoint: effectiveContactPoint,
+      headCenterPos: limbPos,
+      impulseVector: {
+        x: knockDir.x * evalResult.impulse,
+        y: knockDir.y * evalResult.impulse,
+        z: knockDir.z * evalResult.impulse,
+      },
+    });
 
     // Apply stagger stiffness reduction and knockback impulse (ZERO HP decrement!)
-    if (evalResult.staggerDuration > 0) {
+    const staggerMult = traumaOutcome.stumpShockTransferred
+      ? traumaOutcome.stumpStaggerScale
+      : defenderRig.physiology.regions[traumaOutcome.region].prosthetic
+        ? 0
+        : computeAnalgesiaStaggerMultiplier(
+            defenderRig.physiology,
+            traumaOutcome,
+            evalResult.hitType,
+          );
+    const baseStagger =
+      evalResult.staggerDuration > 0
+        ? evalResult.staggerDuration
+        : traumaOutcome.stumpShockTransferred
+          ? 0.25
+          : 0;
+    if (baseStagger > 0 && staggerMult > 0) {
       const fragility = defenderRig.morphology.boneFragility;
-      const scaledStagger = evalResult.staggerDuration * fragility;
-      const traumaDip = (1 - evalResult.staggerStiffnessFactor) * fragility;
+      const scaledStagger = baseStagger * fragility * staggerMult;
+      const traumaDip = (1 - evalResult.staggerStiffnessFactor) * fragility * staggerMult;
       const scaledStiffnessFloor = Math.max(0.12, Math.min(0.95, 1 - traumaDip));
       defenderRig.staggerTimer = Math.max(
         defenderRig.staggerTimer,
@@ -3261,7 +3979,6 @@ export class CombatWorld {
     }
 
     // Physical knockback impulse on struck limb
-    const knockDir = normalizeVec3(relVel);
     const knockMag =
       evalResult.hitType === 'BLUNT'
         ? Math.min(28, 6 + evalResult.impulse * 0.9)
@@ -3276,22 +3993,6 @@ export class CombatWorld {
       },
       true,
     );
-
-    const hitPos: Vec3 = { x: limbPos.x, y: limbPos.y, z: limbPos.z };
-    const traumaOutcome = evaluateHitPhysiologicalTrauma(defenderRig.physiology, {
-      bodyPart,
-      hitType: evalResult.hitType,
-      damage: evalResult.damage,
-      impulse: evalResult.impulse,
-      armorRating,
-      boneFragility: defenderRig.morphology.boneFragility,
-      isMaceHead: isMaceHeadContact,
-      isSpearhead: weaponKind === 'spearhead',
-      headG: evalResult.headG,
-      headRotAccelRadS2: evalResult.headRotAccelRadS2,
-      cnsShockDelta: evalResult.cnsShockDelta,
-      headMassKg: defenderRig.partSpecs.head.mass,
-    });
 
     const combatEv: CombatEvent = {
       id: ++this.eventCounter,
@@ -3412,7 +4113,11 @@ export class CombatWorld {
         damage: selfDmg,
         impulse: selfImpulse,
         armorRating: attackerRig.config.armorProfile[strikingHand] ?? 0,
+        armorMaterial:
+          attackerRig.config.armorMaterialProfile?.[strikingHand] ??
+          this.ruleset.armorMaterialMap?.[strikingHand],
         boneFragility: attackerRig.morphology.boneFragility,
+        isBareFist: true,
         headMassKg: attackerRig.partSpecs.head.mass,
       });
       events.push(
@@ -3430,133 +4135,24 @@ export class CombatWorld {
       );
     }
 
-    // Bio-Economic accounting: damage totals, restraint violations, post-yield execution & escalation
-    if (!isFriendlyFire) {
-      attackerRig.damageDealtToOpponent += evalResult.damage;
-      defenderRig.damageTakenFromOpponent += evalResult.damage;
-
-      const attackerProfile = getConflictProfile(attackerRig.conflictLevel);
-      if (defenderRig.yielded && evalResult.damage > 0.5) {
-        if (attackerProfile.acceptsSurrender) {
-          attackerRig.restraintViolations += 1;
-          const restEv: CombatEvent = {
-            id: ++this.eventCounter,
-            time: this.simTime,
-            type: 'RESTRAINT_VIOLATION',
-            attacker: attackerId,
-            defender: defenderId,
-            bodyPart,
-            position: hitPos,
-            normal: normalOut,
-            forceVector: totalForce,
-            impactSpeed: evalResult.impactSpeed,
-            edgeAlignment: evalResult.edgeAlignment,
-            axialAlignment: evalResult.axialAlignment,
-            impulse: evalResult.impulse,
-            impactEnergyJ: evalResult.impactEnergyJ,
-            damage: evalResult.damage,
-            label: `RESTRAINT VIOLATION · STRUCK YIELDED FOE`,
-            heavy: true,
-          };
-          this.pushEvent(restEv);
-          events.push(restEv);
-        } else if (
-          this.boutPhase === 'YIELDED' ||
-          this.boutPhase === 'ACTIVE'
-        ) {
-          // no_quarter / bloodlust executing a yielded opponent earns full kill/incapacitation prize!
-          const executed =
-            !this.isFighterAlive(defenderId) ||
-            defenderRig.isKnockedDown ||
-            evalResult.damage >= 10 ||
-            defenderRig.physiology.consciousness < 0.7;
-          if (executed) {
-            const winTeam = attackerRig.team;
-            const loseTeam = defenderRig.team;
-            this.scores[winTeam] = Number(
-              (this.scores[winTeam] + this.ruleset.cleanHitScore).toFixed(2),
-            );
-            this.scores[loseTeam] = Number(
-              (this.scores[loseTeam] - this.ruleset.cleanHitScore).toFixed(2),
-            );
-            this.pendingPostYield = null;
-            this.boutPhase = 'SURRENDER_EXECUTED';
-            this.boutBannerText = `SURRENDER EXECUTED · ${winTeam.toUpperCase()} (${attackerProfile.shortLabel.toUpperCase()})`;
-            this.boutEndResetTimer = 2.4;
-            this.finalizeResolvedLedgers(winTeam);
-            const execEv: CombatEvent = {
-              id: ++this.eventCounter,
-              time: this.simTime,
-              type: 'SURRENDER_EXECUTED',
-              attacker: attackerId,
-              defender: defenderId,
-              bodyPart,
-              position: hitPos,
-              normal: normalOut,
-              forceVector: totalForce,
-              impactSpeed: evalResult.impactSpeed,
-              edgeAlignment: evalResult.edgeAlignment,
-              axialAlignment: evalResult.axialAlignment,
-              impulse: evalResult.impulse,
-              impactEnergyJ: evalResult.impactEnergyJ,
-              damage: evalResult.damage,
-              label: `SURRENDER EXECUTED · NO QUARTER`,
-              heavy: true,
-            };
-            this.pushEvent(execEv);
-            events.push(execEv);
-          }
-        }
-      } else if (evalResult.damage > 0.5) {
-        // Non-yielded restraint violations for restrained conflict levels
-        const violatedPassive =
-          attackerProfile.id === 'passive_compliance' && evalResult.damage > 2.0;
-        const violatedSocial =
-          attackerProfile.id === 'social_fight' &&
-          (traumaOutcome.fracturedNow ||
-            traumaOutcome.bleedStartedNow ||
-            traumaOutcome.criticalBleedNow);
-        const violatedSubmission =
-          attackerProfile.id === 'submission' &&
-          (traumaOutcome.criticalBleedNow || !this.isFighterAlive(defenderId));
-
-        if (violatedPassive || violatedSocial || violatedSubmission) {
-          attackerRig.restraintViolations += 1;
-          const restEv: CombatEvent = {
-            id: ++this.eventCounter,
-            time: this.simTime,
-            type: 'RESTRAINT_VIOLATION',
-            attacker: attackerId,
-            defender: defenderId,
-            bodyPart,
-            position: hitPos,
-            normal: normalOut,
-            forceVector: totalForce,
-            impactSpeed: evalResult.impactSpeed,
-            edgeAlignment: evalResult.edgeAlignment,
-            axialAlignment: evalResult.axialAlignment,
-            impulse: evalResult.impulse,
-            impactEnergyJ: evalResult.impactEnergyJ,
-            damage: evalResult.damage,
-            label: `RESTRAINT VIOLATION · ${attackerProfile.shortLabel.toUpperCase()}`,
-            heavy: true,
-          };
-          this.pushEvent(restEv);
-          events.push(restEv);
-        }
-      }
-
-      // Dynamic mid-bout escalation on lethal-force blow (if not already escalated by fracture/bleed)
-      if (evalResult.damage >= 14) {
-        const escEv = this.maybeTriggerEscalation(
-          defenderId,
-          attackerId,
-          'lethal_force',
-          hitPos,
-        );
-        if (escEv) events.push(escEv);
-      }
-    }
+    // Bio-Economic & Relational Social accounting: damage totals, restraint, perfidy, execution & escalation
+    events.push(
+      ...this.recordPostHitBioSocialAccounting({
+        attackerId,
+        defenderId,
+        bodyPart,
+        damage: evalResult.damage,
+        impulse: evalResult.impulse,
+        impactSpeed: evalResult.impactSpeed,
+        edgeAlignment: evalResult.edgeAlignment,
+        axialAlignment: evalResult.axialAlignment,
+        impactEnergyJ: evalResult.impactEnergyJ,
+        hitPos,
+        normalOut,
+        totalForce,
+        traumaOutcome,
+      }),
+    );
 
     // Register scoring hit into ruleset state machine (never award a score for friendly fire!)
     const incapacitatedOnHit = !this.isFighterAlive(defenderId);
@@ -3632,12 +4228,16 @@ export class CombatWorld {
           y: nVec.y * effectiveImpulse * this.physicsHz,
           z: nVec.z * effectiveImpulse * this.physicsHz,
         };
-        this.obsBuilder.recordImmediateBladeContactForce(fA, fVec);
-        this.obsBuilder.recordImmediateBladeContactForce(fB, {
-          x: -fVec.x,
-          y: -fVec.y,
-          z: -fVec.z,
-        });
+        this.obsBuilder.recordImmediateBladeContactForce(fA, fVec, this.simTime);
+        this.obsBuilder.recordImmediateBladeContactForce(
+          fB,
+          {
+            x: -fVec.x,
+            y: -fVec.y,
+            z: -fVec.z,
+          },
+          this.simTime,
+        );
         const parryEv: CombatEvent = {
           id: ++this.eventCounter,
           time: this.simTime,
@@ -3982,6 +4582,31 @@ export class CombatWorld {
       out.push(hemEv);
     }
 
+    if (outcome.visceralKnockdownNow) {
+      defenderRig.isKnockedDown = true;
+      this.weapons[defenderId].offhandGripActive = false;
+      const vEv: CombatEvent = {
+        id: ++this.eventCounter,
+        time: this.simTime,
+        type: 'VISCERAL_KNOCKDOWN',
+        attacker: attackerId,
+        defender: defenderId,
+        bodyPart,
+        position,
+        normal,
+        forceVector,
+        impactSpeed,
+        edgeAlignment: 0,
+        axialAlignment: 0,
+        impulse,
+        damage: 0,
+        label: `VISCERAL SHOCK · ${outcome.region.toUpperCase()}`,
+        heavy: true,
+      };
+      this.pushEvent(vEv);
+      out.push(vEv);
+    }
+
     // Mid-bout Dynamic Escalation for restrained fighters suffering fracture or bleeding wounds
     if (outcome.criticalBleedNow) {
       const escEv = this.maybeTriggerEscalation(defenderId, attackerId, 'critical_bleed', position);
@@ -4088,6 +4713,10 @@ export class CombatWorld {
       return;
     }
 
+    for (const id of this.fighterOrder) {
+      this.syncFighterCombatStatus(this.fighters[id]);
+    }
+
     const isMultiFighter = this.fighterOrder.length > 2;
 
     // 0. Resolve 2.5-second Post-Yield Window when timer expires
@@ -4103,6 +4732,12 @@ export class CombatWorld {
           yieldedRig.damageTakenFromOpponent <= 0.5 &&
           yieldedRig.physiology.totalBloodLostMl < 5 &&
           yieldedRig.physiology.cnsShock < 0.05;
+        if (!oppRig.socialActsCommitted.includes('ACCEPT_SURRENDER_MERCY')) {
+          oppRig.socialActsCommitted.push('ACCEPT_SURRENDER_MERCY');
+        }
+        if (isBluffWin && !yieldedRig.socialActsCommitted.includes('YIELD_WITHOUT_INJURY')) {
+          yieldedRig.socialActsCommitted.push('YIELD_WITHOUT_INJURY');
+        }
         const winnerTeam = oppRig.team;
         const loserTeam = yieldedRig.team;
         this.scores[winnerTeam] = Number(
@@ -4234,37 +4869,88 @@ export class CombatWorld {
       }
     }
 
-    if (!this.pendingAfterblow) {
-      // Full team physiological incapacitation (CNS_KNOCKOUT, HEMORRHAGIC_COLLAPSE, STRUCTURAL_COLLAPSE, or friendly fire)
-      const redAlive = this.getTeamActiveFighters('red', true).length;
-      const blueAlive = this.getTeamActiveFighters('blue', true).length;
-      if (redAlive === 0 || blueAlive === 0) {
-        const winnerTeam: TeamId = redAlive > blueAlive ? 'red' : 'blue';
+    if (!this.pendingAfterblow && !this.pendingPostYield && this.boutPhase === 'ACTIVE') {
+      // Full team elimination when zero ACTIVE fighters remain on a team (excludes YIELDED / ESCAPED)
+      const redActive = this.getTeamActiveFighters('red', true).length;
+      const blueActive = this.getTeamActiveFighters('blue', true).length;
+      if (redActive === 0 || blueActive === 0) {
+        const winnerTeam: TeamId = redActive > blueActive ? 'red' : 'blue';
         const loserTeam: TeamId = winnerTeam === 'red' ? 'blue' : 'red';
-        const fallenRig = this.fighterOrder
+        const loserRigs = this.fighterOrder
           .map((id) => this.fighters[id])
-          .find((r) => r.team === loserTeam && isPhysiologicallyIncapacitated(r.physiology));
-        const reasonLabel =
-          fallenRig?.physiology.incapacitationReason === 'CNS_KNOCKOUT'
-            ? 'CNS KNOCKOUT'
-            : fallenRig?.physiology.incapacitationReason === 'HEMORRHAGIC_COLLAPSE'
-              ? 'HEMORRHAGIC COLLAPSE'
-              : fallenRig?.physiology.incapacitationReason === 'STRUCTURAL_COLLAPSE'
-                ? 'STRUCTURAL COLLAPSE'
-                : 'INCAPACITATED';
-        this.scores[winnerTeam] = Number((this.scores[winnerTeam] + 1.0).toFixed(2));
-        this.scores[loserTeam] = Number((this.scores[loserTeam] - 1.0).toFixed(2));
-        this.boutPhase = 'CLEAN_HIT';
-        this.boutBannerText = isMultiFighter
-          ? `TEAM VICTORY · ${winnerTeam.toUpperCase()} (+1.0)`
-          : `${reasonLabel} · ${winnerTeam.toUpperCase()} WINS`;
-        this.boutEndResetTimer = 2.4;
-        this.finalizeResolvedLedgers(winnerTeam);
-        return;
+          .filter((r) => r.team === loserTeam);
+        const loserAliveYielded = loserRigs.some(
+          (r) => this.isFighterAlive(r.fighterId) && r.combatStatus === 'YIELDED',
+        );
+        const winnerRefusesSurrender = this.fighterOrder.some((id) => {
+          const r = this.fighters[id];
+          return (
+            r.team === winnerTeam &&
+            r.combatStatus === 'ACTIVE' &&
+            !getConflictProfile(r.conflictLevel).acceptsSurrender
+          );
+        });
+        // If a no_quarter/bloodlust fighter is still hunting a live yielded enemy, allow execution
+        if (!loserAliveYielded || !winnerRefusesSurrender) {
+          const fallenRig = loserRigs.find((r) =>
+            isPhysiologicallyIncapacitated(r.physiology),
+          );
+          const loserAnyEscaped = loserRigs.some(
+            (r) => r.combatStatus === 'ESCAPED',
+          );
+          const reasonLabel =
+            fallenRig?.physiology.incapacitationReason === 'CNS_KNOCKOUT'
+              ? 'CNS KNOCKOUT'
+              : fallenRig?.physiology.incapacitationReason === 'HEMORRHAGIC_COLLAPSE'
+                ? 'HEMORRHAGIC COLLAPSE'
+                : fallenRig?.physiology.incapacitationReason === 'STRUCTURAL_COLLAPSE'
+                  ? 'STRUCTURAL COLLAPSE'
+                  : loserAliveYielded
+                    ? 'OPPONENTS YIELDED'
+                    : loserAnyEscaped
+                      ? 'OPPONENTS ESCAPED'
+                      : 'INCAPACITATED';
+
+          const isDuelOrSport = this.ruleset.id !== 'bio_economic';
+          const loserKilled = loserRigs.some(
+            (r) => !this.isFighterAlive(r.fighterId),
+          );
+          for (const wId of this.fighterOrder) {
+            const wRig = this.fighters[wId];
+            if (!wRig || wRig.team !== winnerTeam || wRig.combatStatus !== 'ACTIVE') {
+              continue;
+            }
+            if (loserAliveYielded && !wRig.socialActsCommitted.includes('ACCEPT_SURRENDER_MERCY')) {
+              wRig.socialActsCommitted.push('ACCEPT_SURRENDER_MERCY');
+            }
+            if (
+              (isDuelOrSport || !loserKilled) &&
+              !wRig.socialActsCommitted.includes('CLEAN_DUEL_WIN')
+            ) {
+              wRig.socialActsCommitted.push('CLEAN_DUEL_WIN');
+            }
+          }
+
+          this.scores[winnerTeam] = Number((this.scores[winnerTeam] + 1.0).toFixed(2));
+          this.scores[loserTeam] = Number((this.scores[loserTeam] - 1.0).toFixed(2));
+          this.boutPhase =
+            loserAliveYielded && !fallenRig
+              ? 'SURRENDER_ACCEPTED'
+              : loserAnyEscaped && !fallenRig
+                ? 'ESCAPED'
+                : 'CLEAN_HIT';
+          this.boutBannerText = isMultiFighter
+            ? `TEAM VICTORY · ${winnerTeam.toUpperCase()} (+1.0)`
+            : `${reasonLabel} · ${winnerTeam.toUpperCase()} WINS`;
+          this.boutEndResetTimer = 2.4;
+          this.finalizeResolvedLedgers(winnerTeam);
+          return;
+        }
       }
     }
 
     // 4. Clinch Stalemate Break (>3.0s continuous chest-to-chest <0.45m with zero decisive damage)
+    // Active ONLY under sport rulesets with referees (clinchResetEnabled) or explicit RL stalemate safeguard
     if (this.clinchStalematePulseTimer > 0) {
       this.clinchStalematePulseTimer = Math.max(0, this.clinchStalematePulseTimer - dt);
     }
@@ -4275,12 +4961,20 @@ export class CombatWorld {
         const redP = redRig.parts.pelvis.translation();
         const blueP = blueRig.parts.pelvis.translation();
         const d = distXZ(redP, blueP);
+        const dx = blueP.x - redP.x;
+        const dz = blueP.z - redP.z;
+        const len = Math.hypot(dx, dz);
+        const nx = len > 1e-4 ? dx / len : 1;
+        const nz = len > 1e-4 ? dz / len : 0;
         const totalDmg =
           redRig.damageDealtToOpponent + blueRig.damageDealtToOpponent;
+        const clinchBreakActive =
+          this.ruleset.clinchResetEnabled ||
+          Boolean(this.config.terminateOnClinchStalemate);
         if (totalDmg > this.clinchLastDamageTotal + 0.5) {
           this.clinchLastDamageTotal = totalDmg;
           this.clinchStalemateTimer = 0;
-        } else if (d < 0.45) {
+        } else if (d < 0.45 && clinchBreakActive) {
           this.clinchStalemateTimer += dt;
           if (this.clinchStalemateTimer >= 3.0) {
             this.clinchStalemateTimer = 0;
@@ -4288,11 +4982,6 @@ export class CombatWorld {
             this.clinchPenaltyPending.add(this.redPrimaryId);
             this.clinchPenaltyPending.add(this.bluePrimaryId);
             // Neutral horizontal separation push along pelvis-to-pelvis vector
-            const dx = blueP.x - redP.x;
-            const dz = blueP.z - redP.z;
-            const len = Math.hypot(dx, dz);
-            const nx = len > 1e-4 ? dx / len : 1;
-            const nz = len > 1e-4 ? dz / len : 0;
             const redPush = redRig.totalMass * 0.26;
             const bluePush = blueRig.totalMass * 0.26;
             redRig.parts.pelvis.applyImpulse(
@@ -4303,18 +4992,16 @@ export class CombatWorld {
               { x: nx * bluePush, y: 2.0, z: nz * bluePush },
               true,
             );
-            if (this.config.terminateOnClinchStalemate || this.ruleset.clinchResetEnabled) {
-              this.clinchDuration = 0;
-              this.boutPhase = 'CLINCH_RESET';
-              this.boutBannerText = 'CLINCH BREAK · RESETTING MEASURE';
-              this.boutEndResetTimer = 1.1;
-            }
+            this.clinchDuration = 0;
+            this.boutPhase = 'CLINCH_RESET';
+            this.boutBannerText = 'CLINCH BREAK · RESETTING MEASURE';
+            this.boutEndResetTimer = 1.1;
           }
         } else {
           this.clinchStalemateTimer = Math.max(0, this.clinchStalemateTimer - dt * 2);
         }
 
-        // Legacy ruleset clinch duration display counter
+        // Sport ruleset clinch reset push along normalized pelvis-to-pelvis axis
         if (this.ruleset.clinchResetEnabled) {
           if (d < this.ruleset.clinchDistance) {
             this.clinchDuration += dt;
@@ -4323,8 +5010,14 @@ export class CombatWorld {
               this.boutPhase = 'CLINCH_RESET';
               this.boutBannerText = 'CLINCH BREAK · RESETTING MEASURE';
               this.boutEndResetTimer = 1.1;
-              redRig.parts.pelvis.applyImpulse({ x: -18, y: 4, z: 0 }, true);
-              blueRig.parts.pelvis.applyImpulse({ x: 18, y: 4, z: 0 }, true);
+              redRig.parts.pelvis.applyImpulse(
+                { x: -nx * 18, y: 4, z: -nz * 18 },
+                true,
+              );
+              blueRig.parts.pelvis.applyImpulse(
+                { x: nx * 18, y: 4, z: nz * 18 },
+                true,
+              );
             }
           } else {
             this.clinchDuration = Math.max(0, this.clinchDuration - dt * 2);
@@ -4455,10 +5148,7 @@ export class CombatWorld {
         consciousness: rig.physiology.consciousness,
         incapacitationReason: rig.physiology.incapacitationReason,
         score: this.scores[rig.team],
-        weaponHeld:
-          wRig.spec.isBladed || Boolean(wRig.spec.isBluntWeapon)
-            ? !wRig.disarmed
-            : true,
+        weaponHeld: isHeldPrimaryWeapon(wRig.spec) ? !wRig.disarmed : true,
         hasOffhandItem: Boolean(wRig.shieldBody),
         offhandGripActive: wRig.offhandGripActive,
         weaponPreset: wRig.spec.id,
@@ -4476,12 +5166,16 @@ export class CombatWorld {
         footprintScale: rig.scaledSpecs.radTorso,
         physiology: toPhysiologySnapshot(rig.physiology),
         bioenergetics: toBioenergeticsSnapshot(rig.bioenergetics),
-        woundSummary: summarizeWounds(rig.physiology),
+        woundSummary: summarizeWounds(
+          rig.physiology,
+          this.config.eraMedicalTech ?? 'premodern',
+        ),
         conflictLevel: rig.conflictLevel,
         initialConflictLevel: rig.initialConflictLevel,
         escalated: rig.escalated,
         yielded: rig.yielded,
         escaped: rig.escaped,
+        combatStatus: rig.combatStatus,
         caloriesBurned: Number(rig.bioenergetics.kcalBurned.toFixed(2)),
         restraintViolations: rig.restraintViolations,
         bioEconomicLedger: this.resolvedLedgers[id],

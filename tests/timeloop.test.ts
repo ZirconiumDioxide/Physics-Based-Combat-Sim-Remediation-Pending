@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ACTION_DIM } from '../src/rl/actionAdapter';
 import { DEFAULT_RL2_ARCH, RL2ActorCritic } from '../src/rl/v2/network';
 import { RL2PolicyController } from '../src/rl/v2/policyController';
 import type { CombatWorld } from '../src/sim/world';
@@ -210,8 +211,8 @@ describe('Milestone 4.6: Headless Time-Loop Core (src/timeloop/)', () => {
     expect(res.ghostFrames.length).toBeLessThanOrEqual(140);
     expect(res.actionTape.length).toBeGreaterThan(0);
     for (const vec of res.actionTape) {
-      expect(vec.length).toBe(15);
-      for (let i = 0; i < 15; i++) {
+      expect(vec.length).toBe(ACTION_DIM);
+      for (let i = 0; i < ACTION_DIM; i++) {
         expect(Number.isFinite(vec[i])).toBe(true);
       }
     }

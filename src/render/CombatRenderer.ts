@@ -411,10 +411,13 @@ export class CombatRenderer {
         this.sparks.emitBurst(ev.position, ev.normal, 26, 0xfacc15, 5.6);
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.5);
         this.slowMoRemaining = Math.max(this.slowMoRemaining, 0.35);
+      } else if (ev.type === 'VISCERAL_KNOCKDOWN') {
+        this.sparks.emitBurst(ev.position, ev.normal, 20, 0xf59e0b, 4.6);
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
       } else if (ev.type === 'BLEED_START') {
         this.sparks.emitBurst(ev.position, ev.normal, 10, 0x991b1b, 3.4);
-      } else if (ev.type === 'FRIENDLY_FIRE') {
-        this.sparks.emitBurst(ev.position, ev.normal, 22, 0xf43f5e, 5.4);
+      } else if (ev.type === 'FRIENDLY_FIRE' || ev.type === 'PERFIDY') {
+        this.sparks.emitBurst(ev.position, ev.normal, 22, ev.type === 'PERFIDY' ? 0xa855f7 : 0xf43f5e, 5.4);
         this.hitFlashes.set(ev.defender, 0.11);
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.4);
         this.slowMoRemaining = Math.max(this.slowMoRemaining, 0.24);

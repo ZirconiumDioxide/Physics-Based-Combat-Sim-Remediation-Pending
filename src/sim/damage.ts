@@ -32,6 +32,7 @@ export interface BladeHitInput {
   isMaceHead?: boolean;
   armorPenetration?: number;
   isShaft?: boolean;
+  isTrainingSteel?: boolean;
   weaponEffectiveMassKg?: number;
   bodyPart: BodyPartName;
   partDamageMultiplier: number;
@@ -40,6 +41,11 @@ export interface BladeHitInput {
   ruleset: Ruleset;
   boneFragility?: number;
   headMassKg?: number;
+  contactPoint?: Vec3;
+  headCenterPos?: Vec3;
+  impulseVector?: Vec3;
+  isPaddedGlove?: boolean;
+  isBareFist?: boolean;
 }
 
 export interface HitEvaluationResult {
@@ -125,9 +131,15 @@ function attachHeadKinematics(
     impulse: base.impulse,
     damage: base.damage,
     armorRating: effectivePadding,
+    armorMaterial: input.armorMaterial,
     boneFragility: input.boneFragility ?? 1.0,
     isMaceHead: input.isMaceHead,
+    isPaddedGlove: input.isPaddedGlove,
+    isBareFist: input.isBareFist,
     headMassKg: input.headMassKg,
+    contactPoint: input.contactPoint,
+    headCenterPos: input.headCenterPos,
+    impulseVector: input.impulseVector,
   });
   return {
     ...base,
@@ -208,6 +220,7 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
   const isDrawCutEligible =
     input.isBladed &&
     !input.isShaft &&
+    !input.isTrainingSteel &&
     perpSpeed >= 0.15 &&
     effectiveEdgeAlign > MIN_EDGE_ALIGNMENT &&
     sliceSpeed >= 1.2 &&
@@ -223,7 +236,7 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
   const impactEnergyJ = inwardEnergyJ + sliceEnergyJ;
 
   // 1. Bladed Weapons & Spearheads (Axial Thrusts, True/False-Edge Cuts, Draw-Cuts & Blunt Flat Strikes)
-  if (input.isBladed && !input.isShaft) {
+  if (input.isBladed && !input.isShaft && !input.isTrainingSteel) {
     const thrustAlignThresh = input.isSpearhead ? 0.58 : 0.72;
     const isThrustPose =
       axialAlignment >= thrustAlignThresh &&
@@ -237,8 +250,7 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
         yieldRamp *
         (6.5 + 3.4 * Math.pow(Math.max(0, inwardEnergyJ - 3.5), 0.72)) *
         spearMult *
-        input.partDamageMultiplier *
-        input.ruleset.thrustLethality;
+        input.partDamageMultiplier;
       const thrustTransmission = Math.pow(Math.max(0, 1 - mat.thrustResist), 1.35);
       const damage = Math.min(95, rawThrust * thrustTransmission);
 
@@ -289,8 +301,7 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
         yieldRamp *
         alignFactor *
         (6.0 + 3.1 * Math.pow(Math.max(0, impactEnergyJ - 2.5), 0.72)) *
-        input.partDamageMultiplier *
-        input.ruleset.cutLethality;
+        input.partDamageMultiplier;
       const cutTransmission = Math.pow(Math.max(0, 1 - mat.cutResist), 1.25);
       const damage = Math.min(95, rawCut * cutTransmission);
 
@@ -345,7 +356,6 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
         yieldRamp *
           (4.5 + 1.45 * Math.pow(Math.max(0, flatEnergyJ - 8.0), 0.72)) *
           bluntTransmission *
-          Math.max(0.75, input.ruleset.bluntLethality) *
           input.partDamageMultiplier,
       );
       const effectiveImpulse = Math.max(input.contactImpulse, inwardSpeed * mEff * 1.1);
@@ -409,13 +419,18 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
     inwardEnergyJ,
   );
   const bluntTransmission = (1 - mat.bluntResist) * (1 - mat.paddingFactor * 0.35);
-  const focusMult = input.isMaceHead ? 1.35 : input.isShaft ? 0.72 : 0.82;
+  const focusMult = input.isMaceHead
+    ? 1.35
+    : input.isShaft
+      ? 0.72
+      : input.isTrainingSteel
+        ? 0.65
+        : 0.82;
   const rawBlunt =
     yieldRamp *
     (6.0 + 1.85 * Math.pow(Math.max(0, inwardEnergyJ - 9.0), 0.76)) *
     focusMult *
     bluntTransmission *
-    Math.max(0.7, input.ruleset.bluntLethality) *
     input.partDamageMultiplier;
 
   const damage = upperBodyBlocked
@@ -461,7 +476,9 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
       ? `MACE CRUSH ${inwardEnergyJ.toFixed(0)} J | ${inwardSpeed.toFixed(1)} m/s`
       : input.isShaft
         ? `SHAFT STRIKE ${inwardEnergyJ.toFixed(0)} J | ${inwardSpeed.toFixed(1)} m/s`
-        : `IMPACT ${inwardEnergyJ.toFixed(0)} J | ${inwardSpeed.toFixed(1)} m/s`,
+        : input.isTrainingSteel
+          ? `FEDER HIT ${inwardEnergyJ.toFixed(0)} J | ${inwardSpeed.toFixed(1)} m/s`
+          : `IMPACT ${inwardEnergyJ.toFixed(0)} J | ${inwardSpeed.toFixed(1)} m/s`,
     heavy,
     isScoringHit: false,
   });
@@ -471,7 +488,9 @@ export function evaluateCombatHit(input: BladeHitInput): HitEvaluationResult {
     isScoringHit:
       !input.isShaft &&
       !upperBodyBlocked &&
-      (damage >= 6.0 || maceShockActive || baseEval.headG >= 35),
+      ((input.isTrainingSteel ? damage >= 5.0 : damage >= 6.0) ||
+        maceShockActive ||
+        baseEval.headG >= 35),
   };
 }
 
@@ -486,14 +505,21 @@ export function evaluateHitPhysiologicalTrauma(
     hitType: HitType;
     damage: number;
     impulse: number;
+    impactEnergyJ?: number;
     armorRating: number;
+    armorMaterial?: ArmorMaterialProfile;
     boneFragility: number;
     isMaceHead?: boolean;
     isSpearhead?: boolean;
+    isPaddedGlove?: boolean;
+    isBareFist?: boolean;
     headG?: number;
     headRotAccelRadS2?: number;
     cnsShockDelta?: number;
     headMassKg?: number;
+    contactPoint?: Vec3;
+    headCenterPos?: Vec3;
+    impulseVector?: Vec3;
   },
 ): TraumaOutcome {
   return applyTraumaToPhysiology(phys, params);

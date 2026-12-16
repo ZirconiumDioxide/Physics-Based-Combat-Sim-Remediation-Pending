@@ -1,13 +1,15 @@
-// Smooth continuous biomechanical ActionAdapter (14 motor outputs + 15th emergent yieldIntent)
-// ZERO hardcoded martial arts macros — guards, cuts, thrusts, edge rotation, parries & surrender must emerge!
+// Smooth continuous anatomically symmetric 22D biomechanical ActionAdapter
+// (21 symmetric motor outputs + 22nd emergent yieldIntent)
+// ZERO hardcoded stiffness/damping overrides, ZERO preset-specific pose hacks, ZERO martial arts macros!
 
 import { angleWrap, clamp } from '../sim/math';
 import type { Action, Observation, WeaponPresetId } from '../sim/types';
 
-export const ACTION_DIM = 15;
+export const ACTION_DIM = 22;
 export const RL_ACTION_DIM = ACTION_DIM;
-export const MOTOR_ACTION_DIM = 14;
-export const YIELD_ACTION_INDEX = 14;
+export const RAW_ACTION_DIM = ACTION_DIM;
+export const MOTOR_ACTION_DIM = 21;
+export const YIELD_ACTION_INDEX = 21;
 export const YIELD_INIT_BIAS = -1.2;
 
 /**
@@ -20,6 +22,22 @@ export function computeYieldIntent(raw: number): number {
   return Math.max(0, Math.tanh(raw));
 }
 
+/**
+ * Remaps legacy 14D/15D action channel indices into the symmetric 22D layout
+ * for seamless backward-compatible checkpoint upgrading.
+ */
+export function mapLegacyActionIndex(oldIdx: number, oldActionDim: number): number {
+  if (oldActionDim >= ACTION_DIM || oldIdx < 0) return oldIdx;
+  if (oldActionDim <= 15) {
+    if (oldIdx <= 5) return oldIdx; // 0..5 locomotion & core pitch/twist preserved
+    if (oldIdx <= 11) return oldIdx + 2; // 6..11 (R shoulder/elbow/wrist) -> 8..13
+    if (oldIdx === 12) return 15; // old shoulderL pitch -> 15
+    if (oldIdx === 13) return 18; // old elbowL flex -> 18
+    if (oldIdx === 14) return YIELD_ACTION_INDEX; // old 15th yieldIntent -> 21
+  }
+  return oldIdx;
+}
+
 export interface ActionEncodeOptions {
   facingYaw?: number;
   dt?: number;
@@ -28,8 +46,8 @@ export interface ActionEncodeOptions {
 }
 
 /**
- * Inverse Action Encoder: maps a structured biomechanics `Action` (e.g. from `ScriptedFighterController`)
- * cleanly back into the exact 15D RL action space (`[-1, 1]^14` motor outputs + `yieldIntent ∈ [0, 1]`).
+ * Inverse Action Encoder: maps a structured biomechanics `Action` cleanly back into the
+ * symmetric 22D RL action space (`[-1, 1]^21` motor outputs + `yieldIntent ∈ [0, 1]`).
  * Exact analytical inverse of `ActionAdapter.decode()` (at `alpha = 0`).
  */
 export function encodeFighterActionToRL(
@@ -46,16 +64,13 @@ export function encodeFighterActionToRL(
 
   const curYaw = obs ? obs.proprio.facingYaw : (opts?.facingYaw ?? action.facingYaw);
   const dt = Math.max(1e-4, opts?.dt ?? dtFallback);
-  const weaponPreset: WeaponPresetId =
-    obs?.weaponPreset ?? opts?.weaponPreset ?? 'arming_sword';
   const unlock = clamp(opts?.fullBodyUnlock ?? fullBodyUnlockFallback, 0, 1);
 
-  // 1. Facing turn rate & local forward/strafe velocity
+  // 0..2: Facing turn rate & local forward/strafe velocity
   const dYaw = angleWrap(action.facingYaw - curYaw);
   const turnAction = clamp(dYaw / (2.8 * dt), -1, 1);
   out[2] = turnAction;
 
-  // Match ActionAdapter.decode's exact facingYaw used to rotate forward/strafe into world XZ
   const effFacingYaw = angleWrap(curYaw + turnAction * 2.8 * dt);
   const sinY = Math.sin(effFacingYaw);
   const cosY = Math.cos(effFacingYaw);
@@ -67,7 +82,7 @@ export function encodeFighterActionToRL(
   out[0] = clamp(forwardSpeed >= 0 ? forwardSpeed / 2.35 : forwardSpeed / 1.75, -1, 1);
   out[1] = clamp(strafeSpeed / 1.65, -1, 1);
 
-  // 2. Pelvis height, torso lean & torso twist (scaled by fullBodyUnlock)
+  // 3..6: Pelvis height, torso lean, torso twist, torso lateral bend
   const crouchScale = 0.2 + 0.8 * unlock;
   const leanScale = 0.28 + 0.72 * unlock;
   const twistScale = 0.4 + 0.6 * unlock;
@@ -79,56 +94,72 @@ export function encodeFighterActionToRL(
   );
   out[4] = clamp((action.torsoLeanPitch - 0.06) / (0.28 * leanScale), -1, 1);
   out[5] = clamp(action.torsoTwistYaw / (0.65 * twistScale), -1, 1);
+  out[6] = clamp((action.torsoLateralBend ?? 0) / (0.42 * twistScale), -1, 1);
 
-  // 3. Primary weapon arm (shoulderR, elbowR, wristR)
+  // 7..13: Right arm + clavicle chain (7D)
+  const clavR = action.jointTargets.clavicleR?.eulerXYZ;
+  out[7] = clamp(((clavR?.y ?? 0.05) - 0.05) / 0.2, -1, 1);
+
   const shR = action.jointTargets.shoulderR?.eulerXYZ;
-  out[6] = clamp(((shR?.x ?? -1.1) + 1.1) / 1.25, -1, 1);
-  out[7] = clamp(((shR?.y ?? 0.1) - 0.1) / 0.72, -1, 1);
-  out[8] = clamp((shR?.z ?? 0) / 0.72, -1, 1);
+  out[8] = clamp(((shR?.x ?? -1.1) + 1.1) / 1.25, -1, 1);
+  out[9] = clamp(((shR?.y ?? 0.1) - 0.1) / 0.72, -1, 1);
+  out[10] = clamp((shR?.z ?? 0) / 0.72, -1, 1);
 
   const elRX = action.jointTargets.elbowR?.eulerXYZ?.x ?? -1.12;
-  out[9] = clamp((elRX + 1.12) / 1.02, -1, 1);
+  out[11] = clamp((elRX + 1.12) / 1.02, -1, 1);
 
-  const wPitch = action.wristPitch ?? action.jointTargets.wristR?.eulerXYZ?.x ?? 0.18;
-  const wRoll = action.wristRoll ?? action.jointTargets.wristR?.eulerXYZ?.z ?? 0;
-  out[10] = clamp((wPitch - 0.18) / 0.67, -1, 1);
-  out[11] = clamp(wRoll / 1.3, -1, 1);
+  const wRPitch = action.jointTargets.wristR?.eulerXYZ?.x ?? action.wristPitch ?? 0.18;
+  const wRRoll = action.jointTargets.wristR?.eulerXYZ?.z ?? action.wristRoll ?? 0;
+  out[12] = clamp((wRPitch - 0.18) / 0.67, -1, 1);
+  out[13] = clamp(wRRoll / 1.3, -1, 1);
 
-  // 4. Secondary / off-hand arm (shoulderL, elbowL)
-  const hasBuckler = weaponPreset === 'sword_buckler';
+  // 14..20: Left arm + clavicle chain (7D — exact bilateral mirror of Right arm)
+  const clavL = action.jointTargets.clavicleL?.eulerXYZ;
+  out[14] = clamp((-(clavL?.y ?? -0.05) - 0.05) / 0.2, -1, 1);
+
   const shL = action.jointTargets.shoulderL?.eulerXYZ;
-  const elLX = action.jointTargets.elbowL?.eulerXYZ?.x;
-  if (hasBuckler) {
-    out[12] = clamp(((shL?.x ?? -1.32) + 1.32) / 0.65, -1, 1);
-    out[13] = clamp(((elLX ?? -0.32) + 0.32) / 0.55, -1, 1);
-  } else {
-    out[12] = clamp(((shL?.x ?? -1.05) + 1.05) / 0.8, -1, 1);
-    out[13] = clamp(((elLX ?? -1.1) + 1.1) / 0.95, -1, 1);
-  }
+  out[15] = clamp(((shL?.x ?? -1.1) + 1.1) / 1.25, -1, 1);
+  out[16] = clamp((-(shL?.y ?? -0.1) - 0.1) / 0.72, -1, 1);
+  out[17] = clamp(-(shL?.z ?? 0) / 0.72, -1, 1);
 
-  // 5. Emergent yieldIntent channel ∈ [0, 1]
+  const elLX = action.jointTargets.elbowL?.eulerXYZ?.x ?? -1.12;
+  out[18] = clamp((elLX + 1.12) / 1.02, -1, 1);
+
+  const wLPitch = action.jointTargets.wristL?.eulerXYZ?.x ?? 0.18;
+  const wLRoll = action.jointTargets.wristL?.eulerXYZ?.z ?? 0;
+  out[19] = clamp((wLPitch - 0.18) / 0.67, -1, 1);
+  out[20] = clamp(-wLRoll / 1.3, -1, 1);
+
+  // 21: Emergent yieldIntent channel ∈ [0, 1]
   const y = clamp(action.yieldIntent ?? 0, 0, 1);
   out[YIELD_ACTION_INDEX] = y <= 1e-5 ? 0 : Math.min(1.0, Math.atanh(Math.min(y, 0.995)));
 
   return out;
 }
 
-// Continuous action indices:
-//  0: forwardVel          [-1, 1] -> [-1.8, +2.4] m/s
-//  1: strafeVel           [-1, 1] -> [-1.7, +1.7] m/s
-//  2: turnRate            [-1, 1] -> [-2.6, +2.6] rad/s offset around opponent line
-//  3: crouchOrLunge       [-1, 1] -> [-0.14, +0.06] m pelvis height offset
-//  4: torsoLean           [-1, 1] -> [-0.18, +0.34] rad pitch
-//  5: torsoTwist          [-1, 1] -> [-0.65, +0.65] rad yaw
-//  6: shoulderPitch       [-1, 1] -> [-2.35, +0.15] rad (high overhead <-> low hanging)
-//  7: shoulderYaw         [-1, 1] -> [-0.65, +0.85] rad (wide <-> cross-body)
-//  8: shoulderRoll        [-1, 1] -> [-0.75, +0.75] rad (diagonal cut plane)
-//  9: elbowFlex           [-1, 1] -> [-2.15, -0.08] rad (folded <-> extended thrust/cut)
-// 10: wristPitch          [-1, 1] -> [-0.45, +1.35] rad (high guard <-> horizontal point)
-// 11: wristRoll           [-1, 1] -> [-1.45, +1.45] rad (true edge vs flat rotation!)
-// 12: offhandExtension    [-1, 1] -> [-1.85, -0.25] rad shoulderL pitch + elbow extension
-// 13: offhandStrikeBrace  [-1, 1] -> lateral/extension control for boxing jabs & buckler guards
-// 14: yieldIntent         raw -> Math.max(0, Math.tanh(raw)) in [0, 1] (emergent physical surrender)
+// Symmetric 22D Continuous Action Indices:
+//   0: forwardVel        [-1, 1] -> [-1.75, +2.35] m/s
+//   1: strafeVel         [-1, 1] -> [-1.65, +1.65] m/s
+//   2: turnRate          [-1, 1] -> [-2.8, +2.8] rad/s
+//   3: pelvisHeight      [-1, 1] -> pelvis height offset
+//   4: torsoLeanPitch    [-1, 1] -> forward/back pitch
+//   5: torsoTwistYaw     [-1, 1] -> axial twist
+//   6: torsoLateralBend  [-1, 1] -> lateral slip & evade bend
+//   7: clavicleRDrive    [-1, 1] -> R shoulder-girdle protraction/elevation
+//   8: shoulderRPitch    [-1, 1] -> [-2.35, +0.15] rad
+//   9: shoulderRYaw      [-1, 1] -> [-0.62, +0.82] rad (+ = cross-body inward)
+//  10: shoulderRRoll     [-1, 1] -> [-0.72, +0.72] rad
+//  11: elbowRFlex        [-1, 1] -> [-2.14, -0.10] rad
+//  12: wristRPitch       [-1, 1] -> [-0.49, +0.85] rad
+//  13: wristRRoll        [-1, 1] -> [-1.30, +1.30] rad
+//  14: clavicleLDrive    [-1, 1] -> L shoulder-girdle mirror
+//  15: shoulderLPitch    [-1, 1] -> [-2.35, +0.15] rad
+//  16: shoulderLYaw      [-1, 1] -> [+0.62, -0.82] rad (+ = cross-body inward mirror)
+//  17: shoulderLRoll     [-1, 1] -> [+0.72, -0.72] rad (mirror)
+//  18: elbowLFlex        [-1, 1] -> [-2.14, -0.10] rad
+//  19: wristLPitch       [-1, 1] -> [-0.49, +0.85] rad
+//  20: wristLRoll        [-1, 1] -> [+1.30, -1.30] rad (mirror)
+//  21: yieldIntent       raw -> Math.max(0, Math.tanh(raw)) in [0, 1]
 
 export class ActionAdapter {
   public readonly dim = ACTION_DIM;
@@ -164,7 +195,7 @@ export class ActionAdapter {
 
   /**
    * Apply autoregressive smoothing a_hat_t = (1 - alpha) * a_t + alpha * a_hat_{t-1}
-   * on the 14 biomechanical motor DoFs and ReLU(tanh) on the 15th emergent yieldIntent channel.
+   * on the 21 symmetric biomechanical motor DoFs and ReLU(tanh) on the 22nd yieldIntent channel.
    */
   public decode(rawActions: Float32Array | number[], obs: Observation, dt: number): Action {
     const a = this.alpha;
@@ -187,7 +218,6 @@ export class ActionAdapter {
       deltaSum += ds * ds;
     }
     this.initialized = true;
-    // Smoothness + torque energy metric for Won et al. style -r_energy penalty
     this.lastActionEnergy = energySum / MOTOR_ACTION_DIM + deltaSum * 2.5;
 
     const rawYield =
@@ -200,7 +230,7 @@ export class ActionAdapter {
     const s = this.smoothed;
     const unlock = clamp(this.fullBodyUnlock, 0, 1);
 
-    // 1. Locomotion & facing (centered gently around current yaw with continuous turnRate)
+    // 1. Locomotion & Core (7D)
     const curYaw = obs.proprio.facingYaw;
     const facingYaw = angleWrap(curYaw + s[2] * 2.8 * dt);
     const sinY = Math.sin(facingYaw);
@@ -208,42 +238,43 @@ export class ActionAdapter {
 
     const forwardSpeed = s[0] >= 0 ? s[0] * 2.35 : s[0] * 1.75;
     const strafeSpeed = s[1] * 1.65;
-
-    // Forward = (+sinY, +cosY), Left = (+cosY, -sinY)
     const vx = sinY * forwardSpeed + cosY * strafeSpeed;
     const vz = cosY * forwardSpeed - sinY * strafeSpeed;
 
-    // Progressive DoF Unlock (Heess et al. 2017): smoothly scales crouch/lunge depth & torso lean/twist
     const crouchScale = 0.2 + 0.8 * unlock;
     const leanScale = 0.28 + 0.72 * unlock;
     const twistScale = 0.4 + 0.6 * unlock;
     const pelvisHeightOffset = -0.02 - 0.04 * unlock + s[3] * (0.14 * crouchScale);
     const torsoLeanPitch = 0.06 + s[4] * (0.28 * leanScale);
     const torsoTwistYaw = s[5] * (0.65 * twistScale);
+    const torsoLateralBend = s[6] * (0.42 * twistScale);
 
-    // 2. Continuous primary arm & weapon orientation (NO discrete guard/attack macros)
-    const shoulderPitch = -1.1 + s[6] * 1.25; // [-2.35, +0.15]
-    const shoulderYaw = 0.1 + s[7] * 0.72; // [-0.62, +0.82]
-    const shoulderRoll = s[8] * 0.72; // [-0.72, +0.72]
-    const elbowFlex = -1.12 + s[9] * 1.02; // [-2.14, -0.10]
-    const wristPitch = clamp(0.18 + s[10] * 0.67, -0.85, 0.85); // [-0.85, +0.85]
-    const wristRoll = clamp(s[11] * 1.3, -1.3, 1.3); // [-1.3, +1.3] controls true edge vs flat!
+    // 2. Right Arm + Clavicle (7D) — zero stiffness/damping overrides
+    const clavRY = clamp(0.05 + s[7] * 0.2, -0.15, 0.25);
+    const clavRZ = clamp(-0.1 - s[7] * 0.12, -0.22, 0.02);
+    const shoulderRPitch = -1.1 + s[8] * 1.25;
+    const shoulderRYaw = 0.1 + s[9] * 0.72;
+    const shoulderRRoll = s[10] * 0.72;
+    const elbowRFlex = -1.12 + s[11] * 1.02;
+    const wristRPitch = clamp(0.18 + s[12] * 0.67, -0.85, 0.85);
+    const wristRRoll = clamp(s[13] * 1.3, -1.3, 1.3);
 
-    // 3. Continuous secondary / off-hand arm control (boxing jab, buckler guard, balance)
-    const hasBuckler = obs.weaponPreset === 'sword_buckler';
-    const offShoulderPitch = hasBuckler ? -1.32 + s[12] * 0.65 : -1.05 + s[12] * 0.8;
-    const offShoulderYaw = hasBuckler ? -0.22 + s[13] * 0.45 : -0.15 + s[13] * 0.55;
-    const offShoulderRoll = hasBuckler ? 0.08 - s[13] * 0.22 : 0.18 - s[13] * 0.28;
-    const offElbowFlex = hasBuckler
-      ? clamp(-0.32 + s[13] * 0.55, -1.65, -0.08)
-      : -1.1 + s[13] * 0.95; // [-2.05, -0.15]
+    // 3. Left Arm + Clavicle (7D) — exact anatomical mirror of Right Arm
+    const clavLY = clamp(-0.05 - s[14] * 0.2, -0.25, 0.15);
+    const clavLZ = clamp(0.1 + s[14] * 0.12, -0.02, 0.22);
+    const shoulderLPitch = -1.1 + s[15] * 1.25;
+    const shoulderLYaw = -0.1 - s[16] * 0.72;
+    const shoulderLRoll = -s[17] * 0.72;
+    const elbowLFlex = -1.12 + s[18] * 1.02;
+    const wristLPitch = clamp(0.18 + s[19] * 0.67, -0.85, 0.85);
+    const wristLRoll = clamp(-s[20] * 1.3, -1.3, 1.3);
 
-    // Infer whether limb velocity is high purely for telemetry display (NOT affecting physics)
     const armDelta =
-      Math.abs(s[6] - this.prevSmoothed[6]) +
-      Math.abs(s[9] - this.prevSmoothed[9]) +
-      Math.abs(s[13] - this.prevSmoothed[13]);
-    const isAttacking = yieldIntent <= 0.72 && armDelta > 0.085;
+      Math.abs(s[8] - this.prevSmoothed[8]) +
+      Math.abs(s[11] - this.prevSmoothed[11]) +
+      Math.abs(s[15] - this.prevSmoothed[15]) +
+      Math.abs(s[18] - this.prevSmoothed[18]);
+    const isAttacking = yieldIntent <= 0.72 && armDelta * 0.85 > 0.085;
 
     return {
       moveVelocityXZ: { x: vx, y: 0, z: vz },
@@ -251,40 +282,19 @@ export class ActionAdapter {
       pelvisHeightOffset,
       torsoLeanPitch,
       torsoTwistYaw,
+      torsoLateralBend,
       jointTargets: {
-        shoulderR: {
-          eulerXYZ: { x: shoulderPitch, y: shoulderYaw, z: shoulderRoll },
-          stiffness: 240,
-          damping: 13,
-        },
-        elbowR: {
-          eulerXYZ: { x: elbowFlex, y: 0, z: 0 },
-          stiffness: 175,
-          damping: 10,
-        },
-        wristR: {
-          eulerXYZ: { x: wristPitch, y: 0, z: wristRoll },
-          stiffness: 135,
-          damping: 8,
-        },
-        shoulderL: {
-          eulerXYZ: { x: offShoulderPitch, y: offShoulderYaw, z: offShoulderRoll },
-          stiffness: 190,
-          damping: 11,
-        },
-        elbowL: {
-          eulerXYZ: { x: offElbowFlex, y: 0, z: 0 },
-          stiffness: 150,
-          damping: 9,
-        },
-        wristL: {
-          eulerXYZ: hasBuckler ? { x: 0.04, y: 0.16, z: 0 } : { x: 0.1, y: 0, z: 0 },
-          stiffness: hasBuckler ? 95 : 75,
-          damping: 6,
-        },
+        clavicleR: { eulerXYZ: { x: 0, y: clavRY, z: clavRZ } },
+        shoulderR: { eulerXYZ: { x: shoulderRPitch, y: shoulderRYaw, z: shoulderRRoll } },
+        elbowR: { eulerXYZ: { x: elbowRFlex, y: 0, z: 0 } },
+        wristR: { eulerXYZ: { x: wristRPitch, y: 0, z: wristRRoll } },
+        clavicleL: { eulerXYZ: { x: 0, y: clavLY, z: clavLZ } },
+        shoulderL: { eulerXYZ: { x: shoulderLPitch, y: shoulderLYaw, z: shoulderLRoll } },
+        elbowL: { eulerXYZ: { x: elbowLFlex, y: 0, z: 0 } },
+        wristL: { eulerXYZ: { x: wristLPitch, y: 0, z: wristLRoll } },
       },
-      wristPitch,
-      wristRoll,
+      wristPitch: wristRPitch,
+      wristRoll: wristRRoll,
       yieldIntent,
       intentLabel: yieldIntent > 0.72 ? 'Yielding' : 'Neural Policy',
       isAttacking,

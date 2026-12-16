@@ -3,14 +3,23 @@
 // (bloodLostMl, peakHeadG, fractures[], incapacitation). ZERO abstract HP.
 // 100% Headless TypeScript (zero React/DOM/Three.js imports).
 
+import { clamp } from './math';
 import {
-  ANATOMICAL_REGIONS,
   HEMORRHAGIC_COLLAPSE_FRACTION,
   summarizeWounds,
   type AnatomicalRegion,
+  type EraMedicalTech,
   type PhysiologyState,
   type WoundSummary,
 } from './physiology';
+import {
+  evaluateSocialFallout,
+  type EncounterWitness,
+  type FighterSocialProfile,
+  type SocialActType,
+  type SocialFalloutResult,
+  type TestimonyPacket,
+} from './socialModel';
 
 export type ConflictLevelId =
   | 'bloodlust'
@@ -286,12 +295,56 @@ export function resolveConflictLevelSelection(
   return selection;
 }
 
-export type EscalationTrigger = 'fracture' | 'bleed' | 'critical_bleed' | 'lethal_force';
+export const LIFE_VALUE_BASE = 1800;
+
+export type EscalationTrigger =
+  | 'fracture'
+  | 'bleed'
+  | 'critical_bleed'
+  | 'lethal_force'
+  | 'weapon_mismatch'
+  | 'yield_violated'
+  | 'cornered_assault'
+  | 'cognitive_threat';
 
 export function resolveEscalationTarget(
   current: ConflictLevelId,
   trigger: EscalationTrigger,
 ): ConflictLevelId | null {
+  if (trigger === 'yield_violated' || trigger === 'cornered_assault') {
+    if (
+      current === 'passive_compliance' ||
+      current === 'evasion_flight' ||
+      current === 'social_fight' ||
+      current === 'submission' ||
+      current === 'combat_sport'
+    ) {
+      return 'lethal';
+    }
+    return null;
+  }
+  if (trigger === 'weapon_mismatch') {
+    if (current === 'social_fight' || current === 'submission') {
+      return 'lethal';
+    }
+    if (current === 'passive_compliance') {
+      return 'evasion_flight';
+    }
+    return null;
+  }
+  if (trigger === 'cognitive_threat') {
+    if (
+      current === 'social_fight' ||
+      current === 'submission' ||
+      current === 'evasion_flight'
+    ) {
+      return 'lethal';
+    }
+    if (current === 'passive_compliance') {
+      return 'evasion_flight';
+    }
+  }
+
   const profile = getConflictProfile(current);
   if (trigger === 'critical_bleed' && profile.criticalEscalationTarget) {
     return profile.criticalEscalationTarget !== current
@@ -324,6 +377,7 @@ export interface BioEconomicLedgerInput {
   won: boolean;
   wounds?: WoundSummary;
   physiology?: PhysiologyState;
+  eraMedicalTech?: EraMedicalTech;
   died?: boolean;
   caloriesBurned: number;
   oxygenDebtJ?: number;
@@ -331,6 +385,13 @@ export interface BioEconomicLedgerInput {
   peakHeadG?: number;
   restraintViolations: number;
   opponentDealtZeroDamage?: boolean;
+  stakeValue?: number;
+  socialFallout?: SocialFalloutResult;
+  actsCommitted?: SocialActType[];
+  witnesses?: EncounterWitness[];
+  socialProfile?: FighterSocialProfile;
+  actorId?: string;
+  isFighterAliveAndConscious?: (id: string) => boolean;
 }
 
 export interface BioEconomicLedger {
@@ -351,6 +412,14 @@ export interface BioEconomicLedger {
   deathCost: number;
   restraintViolations: number;
   restraintViolationCost: number;
+  socialImpact: number;
+  externalSocialImpact: number;
+  internalConscienceImpact: number;
+  enforcementCost: number;
+  sepsisRisk: number;
+  projectedMortalityRisk: number;
+  testimonyPackets?: TestimonyPacket[];
+  actsCommitted?: SocialActType[];
   netFitness: number;
   worthIt: boolean;
   summary: string;
@@ -358,8 +427,8 @@ export interface BioEconomicLedger {
 
 /**
  * Translates end-of-bout real physiological state + exact thermodynamic kcalBurned & EPOC oxygenDebtJ
- * into biological fitness:
- *   netFitness = V_prize - C_calories - C_healingDays - C_disabledForaging - C_death - C_restraintViolations
+ * + relational witness/norm social fallout into biological fitness:
+ *   netFitness = V_prize + V_social - C_calories - C_healingDays - C_disabledForaging - C_death (- fallback restraintCost)
  */
 export function computeBioEconomicLedger(
   input: BioEconomicLedgerInput,
@@ -367,10 +436,11 @@ export function computeBioEconomicLedger(
   const profile = getConflictProfile(input.conflictLevel);
   const initialLevel = input.initialConflictLevel ?? input.conflictLevel;
   const escalated = Boolean(input.escalated || initialLevel !== input.conflictLevel);
+  const eraTech: EraMedicalTech = input.eraMedicalTech ?? 'premodern';
   const w: WoundSummary =
     input.wounds ??
     (input.physiology
-      ? summarizeWounds(input.physiology)
+      ? summarizeWounds(input.physiology, eraTech)
       : {
           fractures: [],
           lacerationCount: 0,
@@ -379,6 +449,8 @@ export function computeBioEconomicLedger(
           peakHeadG: input.peakHeadG ?? 0,
           disabledLimbs: [],
           estimatedHealingDays: 0,
+          sepsisRisk: 0,
+          projectedMortalityRisk: input.died ? 1 : 0,
           fatal: Boolean(input.died),
           incapacitationReason: input.died ? 'HEMORRHAGIC_COLLAPSE' : 'NONE',
         });
@@ -393,8 +465,6 @@ export function computeBioEconomicLedger(
     (input.peakHeadG ?? (input.physiology ? input.physiology.peakHeadG : w.peakHeadG)).toFixed(1),
   );
   const oxygenDebtJ = Math.max(0, Math.round(input.oxygenDebtJ ?? 0));
-  const cnsKnockout = Boolean(input.physiology?.cnsKnockout);
-  const concussionTimer = input.physiology?.concussionTimer ?? 0;
 
   const isFatal =
     Boolean(input.died) ||
@@ -403,62 +473,15 @@ export function computeBioEconomicLedger(
     Boolean(input.physiology?.hemorrhagicCollapse) ||
     bloodFraction < HEMORRHAGIC_COLLAPSE_FRACTION;
 
-  // Estimate biological recovery time (healingDays) strictly from real localized trauma
-  let healingDays = 0;
-  let disabledDays = 0;
+  // Single Source of Medical Truth: consume WoundSummary healing days directly
+  const healingDays = w.estimatedHealingDays;
+  const disabledDays = Math.round(
+    healingDays *
+      (w.fractures.length > 0 ? 0.72 : w.disabledLimbs.length > 0 ? 0.6 : 0.35),
+  );
 
-  // Limb & core fractures: 28–32 days each
-  for (const reg of w.fractures) {
-    const days = reg === 'torso' || reg === 'head' ? 32 : 28;
-    healingDays += days;
-    disabledDays += reg === 'armR' || reg === 'legL' || reg === 'legR' ? 24 : 18;
-  }
-
-  // Lacerations / soft-tissue trauma
-  const bleedingCount = w.lacerationCount;
-  if (bleedingCount > 0) {
-    healingDays += bleedingCount * 4;
-    disabledDays += bleedingCount * 2;
-  }
-
-  // Non-fracture soft-tissue contusions from localized limb integrity loss
-  if (input.physiology && w.fractures.length === 0 && bleedingCount === 0) {
-    let totalIntegrityLoss = 0;
-    for (const r of ANATOMICAL_REGIONS) {
-      const regState = input.physiology.regions[r];
-      if (!regState.prosthetic) {
-        totalIntegrityLoss += Math.max(0, 1 - regState.integrity);
-      }
-    }
-    if (totalIntegrityLoss > 0.15) {
-      const bruiseDays = Math.round(totalIntegrityLoss * 6);
-      healingDays += bruiseDays;
-      disabledDays += Math.round(bruiseDays * 0.35);
-    }
-  }
-
-  // Neurological concussion / CNS knockout recovery
-  if (cnsKnockout) {
-    healingDays += 14;
-    disabledDays += 10;
-  } else if (concussionTimer > 0.05 || peakHeadG >= 45) {
-    healingDays += 5;
-    disabledDays += 3;
-  }
-
-  // Hemodynamic blood loss recovery: severe depletion (< 62%) carries heavy recovery burden
-  if (bloodFraction < 0.62) {
-    const deficit = Math.max(0, 0.62 - bloodFraction);
-    const bloodDays = Math.round(45 + deficit * 55);
-    healingDays += bloodDays;
-    disabledDays += Math.round(bloodDays * 0.75);
-  } else if (bloodFraction < 0.85) {
-    const modDays = Math.round((0.85 - bloodFraction) * 32);
-    healingDays += modDays;
-    disabledDays += Math.round(modDays * 0.4);
-  }
-
-  // Prize valuation (V_prize)
+  // Prize valuation (V_prize) using decoupled explicit stakeValue when provided
+  const basePrize = input.stakeValue ?? profile.prizeValue;
   let prizeGained = 0;
   if (input.won) {
     if (
@@ -467,25 +490,23 @@ export function computeBioEconomicLedger(
       input.outcome === 'BLUFF_WIN' ||
       input.outcome === 'SURRENDER_EXECUTED'
     ) {
-      prizeGained = profile.prizeValue;
+      prizeGained = basePrize;
     } else if (input.outcome === 'ESCAPED') {
       prizeGained =
-        profile.id === 'evasion_flight'
-          ? profile.prizeValue
-          : Math.round(profile.prizeValue * 0.45);
+        profile.id === 'evasion_flight' ? basePrize : Math.round(basePrize * 0.45);
     } else {
-      prizeGained = profile.prizeValue;
+      prizeGained = basePrize;
     }
   } else if (input.outcome === 'ESCAPED' && profile.id === 'evasion_flight') {
-    prizeGained = profile.prizeValue;
+    prizeGained = basePrize;
   } else if (input.outcome === 'DRAW' && profile.id === 'evasion_flight' && !isFatal) {
-    prizeGained = Math.round(profile.prizeValue * 0.65);
+    prizeGained = Math.round(basePrize * 0.65);
   } else if (
     input.outcome === 'SURRENDER_ACCEPTED' &&
     profile.id === 'passive_compliance' &&
     !isFatal
   ) {
-    prizeGained = Math.round(profile.prizeValue * 0.5);
+    prizeGained = Math.round(basePrize * 0.5);
   }
 
   const caloriesBurned = Math.max(0, Number(input.caloriesBurned.toFixed(2)));
@@ -494,22 +515,67 @@ export function computeBioEconomicLedger(
   const caloriesCost = Number(((caloriesBurned + epocKcal * 0.5) * 0.08).toFixed(2));
   const healingCost = Number((healingDays * 1.45).toFixed(2));
   const disabledForagingCost = Number((disabledDays * 0.95).toFixed(2));
-  const deathCost = isFatal ? 240 : 0;
+  const deathCost = isFatal
+    ? LIFE_VALUE_BASE
+    : Math.round(LIFE_VALUE_BASE * clamp(w.projectedMortalityRisk, 0, 1));
   const restraintViolations = Math.max(0, Math.round(input.restraintViolations));
-  const restraintViolationCost = Number(
-    (restraintViolations * 18 * Math.max(0.5, profile.weights.restraint)).toFixed(2),
-  );
 
-  const netFitness = Number(
-    (
+  const fallout: SocialFalloutResult | null =
+    input.socialFallout ??
+    (input.actsCommitted !== undefined ||
+    input.witnesses !== undefined ||
+    input.socialProfile !== undefined
+      ? evaluateSocialFallout({
+          actorId: input.actorId ?? 'actor',
+          actsCommitted: input.actsCommitted ?? [],
+          witnesses: input.witnesses ?? [],
+          socialProfile: input.socialProfile,
+          isFighterAliveAndConscious: input.isFighterAliveAndConscious,
+          stakeValue: basePrize,
+        })
+      : null);
+
+  let socialImpact = 0;
+  let externalSocialImpact = 0;
+  let internalConscienceImpact = 0;
+  let enforcementCost = 0;
+  let restraintViolationCost = 0;
+  let netFitnessRaw: number;
+
+  if (fallout) {
+    socialImpact = fallout.totalSocialImpact;
+    externalSocialImpact = fallout.externalSocialImpact;
+    internalConscienceImpact = fallout.internalConscienceImpact;
+    enforcementCost = fallout.enforcementCost;
+    restraintViolationCost = fallout.enforcementCost;
+    netFitnessRaw =
+      prizeGained +
+      socialImpact -
+      caloriesCost -
+      healingCost -
+      disabledForagingCost -
+      deathCost;
+  } else {
+    restraintViolationCost =
+      restraintViolations > 0
+        ? Number(
+            (
+              (Math.max(45, basePrize) * 1.4 + 95) *
+              Math.pow(restraintViolations, 1.35) *
+              Math.max(0.5, profile.weights.restraint)
+            ).toFixed(2),
+          )
+        : 0;
+    netFitnessRaw =
       prizeGained -
       caloriesCost -
       healingCost -
       disabledForagingCost -
       deathCost -
-      restraintViolationCost
-    ).toFixed(2),
-  );
+      restraintViolationCost;
+  }
+
+  const netFitness = Number(netFitnessRaw.toFixed(2));
   const worthIt = !isFatal && netFitness > 0;
 
   let summary: string;
@@ -520,11 +586,11 @@ export function computeBioEconomicLedger(
   } else if (input.outcome === 'SURRENDER_ACCEPTED' && input.won) {
     summary = `Surrender accepted (+${prizeGained} prize, ${healingDays}d recovery) — ${worthIt ? 'worth it.' : 'costly victory.'}`;
   } else if (input.outcome === 'SURRENDER_EXECUTED' && input.won) {
-    summary = `Yielded foe executed (+${prizeGained} prize, ${restraintViolations} restraint flags).`;
+    summary = `Yielded foe executed (+${prizeGained} prize, ${restraintViolations} restraint flags, ${netFitness.toFixed(1)} net ROI).`;
   } else if (input.outcome === 'ESCAPED') {
     summary = `Disengaged past perimeter (${healingDays}d recovery, ${caloriesBurned.toFixed(1)} kcal) — ${worthIt ? 'clean survival.' : 'bruised escape.'}`;
   } else if (input.won && !worthIt) {
-    summary = `Pyrrhic victory: +${prizeGained} prize outweighed by ${healingDays}d recovery (${netFitness.toFixed(1)} net ROI).`;
+    summary = `Pyrrhic victory: +${prizeGained} prize outweighed by ${healingDays}d recovery & fallout (${netFitness.toFixed(1)} net ROI).`;
   } else if (input.won) {
     summary = `Clean victory (+${prizeGained} prize, ${healingDays}d recovery, +${netFitness.toFixed(1)} net ROI).`;
   } else if (input.outcome === 'YIELDED_LOSS') {
@@ -551,6 +617,18 @@ export function computeBioEconomicLedger(
     deathCost,
     restraintViolations,
     restraintViolationCost,
+    socialImpact,
+    externalSocialImpact,
+    internalConscienceImpact,
+    enforcementCost,
+    sepsisRisk: w.sepsisRisk,
+    projectedMortalityRisk: w.projectedMortalityRisk,
+    ...(fallout
+      ? {
+          testimonyPackets: fallout.testimonyPackets,
+          actsCommitted: fallout.actsCommitted,
+        }
+      : {}),
     netFitness,
     worthIt,
     summary,

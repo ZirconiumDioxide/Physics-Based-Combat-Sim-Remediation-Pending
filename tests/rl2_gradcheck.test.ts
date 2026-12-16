@@ -80,10 +80,10 @@ describe('RL 2.0 Core: RunningMeanStd, Analytic Autograd, Freeze Transfer & Seri
   });
 
   it('2. Finite-difference gradient check passes across ALL parameter slices with Truncated BPTT & done cut', () => {
-    // Also verify default production network stays compact (~20k-42k params including EntityAttention)
+    // Also verify default production network stays compact (~45k-65k params including 97D/87D/22D & Entity/Episodic attention)
     const prodNet = new RL2ActorCritic(DEFAULT_RL2_ARCH, 7);
     expect(prodNet.paramCount).toBeGreaterThan(20_000);
-    expect(prodNet.paramCount).toBeLessThan(42_000);
+    expect(prodNet.paramCount).toBeLessThan(65_000);
 
     const net = new RL2ActorCritic(TINY_ARCH, 42);
     const rng = new SeededPRNG(999);

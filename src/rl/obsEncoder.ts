@@ -137,7 +137,7 @@ export class ObsEncoder {
       dst[i++] = 0;
     }
 
-    dst[i++] = e.opponentIsAttacking ? 1 : -1;
+    dst[i++] = e.opponentVisible ? 1 : -1;
     dst[i++] = e.opponentAlive ? 1 : -1;
 
     // --- 3. Compact 3x3 Local Terrain Heightmap (9 features) ---

@@ -196,7 +196,7 @@ describe('Bioenergetics & Real 3-Pillar Physiology', () => {
 
     let sawHemorrhagicEvent = false;
     let checked30PctCoupling = false;
-    for (let i = 0; i < 14 * 240; i++) {
+    for (let i = 0; i < 26 * 240; i++) {
       const evs = world.stepPhysicsSubstep();
       if (evs.some((e) => e.type === 'HEMORRHAGIC_COLLAPSE')) {
         sawHemorrhagicEvent = true;
@@ -215,7 +215,7 @@ describe('Bioenergetics & Real 3-Pillar Physiology', () => {
     const rig = world.getFighterRig('red');
     expect(checked30PctCoupling).toBe(true);
     expect(sawHemorrhagicEvent).toBe(true);
-    expect(rig.physiology.bloodFraction).toBeLessThan(0.5);
+    expect(rig.physiology.bloodFraction).toBeLessThan(0.62);
     expect(rig.physiology.hemorrhagicCollapse).toBe(true);
     expect(rig.physiology.consciousness).toBe(0);
     expect(resolveIncapacitationReason(rig.physiology)).toBe('HEMORRHAGIC_COLLAPSE');

@@ -1520,8 +1520,16 @@ export class DPPOTrainer {
           ...DEFAULT_RL2_ARCH,
           proprioDim: loadedProprioRms.dim,
           contextDim: loadedContextRms.dim,
+          actionDim: 15,
           episodicSlots: 0,
           episodicAttnDim: 0,
+        },
+        // R1-R5 (entity attention + episodic attention, 15D action, 5 value channels)
+        {
+          ...DEFAULT_RL2_ARCH,
+          proprioDim: loadedProprioRms.dim,
+          contextDim: loadedContextRms.dim,
+          actionDim: 15,
         },
         // M4.0-M4.2 variant with current action/critic dims, no episodic attention
         {

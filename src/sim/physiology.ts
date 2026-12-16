@@ -1,16 +1,35 @@
 // 100% Headless 3-Pillar Real Incapacitation Physiology, Hill-Type Joint Actuators,
-// Anatomical Pathologies (Contracture / Passive-Spring Prosthesis),
-// Hemodynamic Blood Volume (mL), CNS Head G-Force / Concussion, Structural Failure & Wound Summary.
+// 9-Region Anatomical Pathologies (Contracture / Passive-Spring Prosthesis),
+// Poiseuille Clinical Hemodynamics, Contact-Point CNS Shock, Composure, Visceral Shock & Sepsis Risk.
 // ZERO arcade HP counters. Zero React/DOM/Three.js imports.
 
-import { clamp } from './math';
-import type { BodyPartName, HitType, JointName, Vec3 } from './types';
+import { armorScalarToMaterial } from './armor';
+import { clamp, crossVec3, lenVec3, normalizeVec3, subVec3 } from './math';
+import type {
+  ArmorMaterialProfile,
+  BodyPartName,
+  HitType,
+  JointName,
+  Vec3,
+} from './types';
 
-export type AnatomicalRegion = 'armR' | 'armL' | 'legR' | 'legL' | 'torso' | 'head';
+export type AnatomicalRegion =
+  | 'head'
+  | 'chest'
+  | 'abdomen'
+  | 'clavicleL'
+  | 'clavicleR'
+  | 'armL'
+  | 'armR'
+  | 'legL'
+  | 'legR';
 
 export const ANATOMICAL_REGIONS: readonly AnatomicalRegion[] = [
   'head',
-  'torso',
+  'chest',
+  'abdomen',
+  'clavicleL',
+  'clavicleR',
   'armL',
   'armR',
   'legL',
@@ -23,10 +42,15 @@ export type IncapacitationReason =
   | 'CNS_KNOCKOUT'
   | 'STRUCTURAL_COLLAPSE';
 
+export type EraMedicalTech = 'premodern' | 'modern';
+
 export const BLOOD_ML_PER_KG = 70; // ~5,250 mL for a 75 kg adult
-export const HEMODYNAMIC_STRESS_FRACTION = 0.75; // elevated stress & torque degradation
-export const HEMODYNAMIC_SEVERE_FRACTION = 0.62; // severe motor/vision impairment
-export const HEMORRHAGIC_COLLAPSE_FRACTION = 0.5; // hypovolemic blackout & full ragdoll
+export const HEMODYNAMIC_STRESS_FRACTION = 0.85; // ATLS Class II stress & mild torque degradation (15% loss)
+export const HEMODYNAMIC_SEVERE_FRACTION = 0.70; // ATLS Class III severe motor/vision impairment (30% loss)
+export const HEMORRHAGIC_COLLAPSE_FRACTION = 0.62; // ATLS Class III-IV hypovolemic syncope / upright collapse (38% loss)
+export const HEMORRHAGIC_DEATH_FRACTION = 0.50; // Clinical exsanguination death (50% blood loss)
+export const MAX_CARDIAC_BLEED_ML_PER_SEC = 140; // Cardiac-bounded ceiling for 75 kg human
+export const DEFAULT_COMPOSURE = 0.55;
 export const CNS_KNOCKOUT_THRESHOLD = 0.92; // immediate neurological KO
 
 export type GripMode = 'auto' | 'one_handed' | 'two_handed';
@@ -51,18 +75,31 @@ export interface AnatomicalCondition {
 
 export interface LimbPhysiologyState {
   integrity: number; // [0..1], 1 = healthy
+  softTissueIntegrity: number; // [0..1], musculo-tendon integrity decoupled from bone fracture
   fractured: boolean;
-  /** Active blood loss from this region in mL/s */
+  /** Active Poiseuille-scaled blood loss from this region in mL/s */
   bleedRateMlPerSec: number;
+  arterialBleedRateMlPerSec: number;
+  venousBleedRateMlPerSec: number;
+  hasOpenWound: boolean;
   prosthetic: boolean;
 }
 
 export interface InitialPhysiologyConfig {
   regions?: Partial<
     Record<
-      AnatomicalRegion,
+      AnatomicalRegion | 'torso',
       Partial<
-        Pick<LimbPhysiologyState, 'integrity' | 'fractured' | 'bleedRateMlPerSec'> & {
+        Pick<
+          LimbPhysiologyState,
+          | 'integrity'
+          | 'softTissueIntegrity'
+          | 'fractured'
+          | 'bleedRateMlPerSec'
+          | 'arterialBleedRateMlPerSec'
+          | 'venousBleedRateMlPerSec'
+          | 'hasOpenWound'
+        > & {
           /** Legacy fraction-per-sec field migrated cleanly to bleedRateMlPerSec */
           bleedContribution?: number;
         }
@@ -77,11 +114,15 @@ export interface InitialPhysiologyConfig {
   bloodVolume?: number;
   /** Initial active bleed rate in mL/s */
   bleedRateMlPerSec?: number;
+  arterialBleedRateMlPerSec?: number;
+  venousBleedRateMlPerSec?: number;
   /** Legacy normalized fraction/s bleed rate field migrated cleanly */
   bleedRate?: number;
   /** Initial CNS concussion shock in [0..1] */
   cnsShock?: number;
   stress?: number;
+  composure?: number;
+  encounterThreat?: number;
   concussionTimer?: number;
   conditions?: AnatomicalCondition[];
 }
@@ -94,6 +135,8 @@ export interface WoundSummary {
   peakHeadG: number;
   disabledLimbs: AnatomicalRegion[];
   estimatedHealingDays: number;
+  sepsisRisk: number;
+  projectedMortalityRisk: number;
   fatal: boolean;
   incapacitationReason: IncapacitationReason;
 }
@@ -108,22 +151,19 @@ export interface PhysiologyObservation {
   consciousness: number; // [0..1] derived from bloodFraction & cnsShock
   stress: number;
   concussed: number; // [0..1]
+  regionIntegrity: Record<AnatomicalRegion, number>;
+  regionFractured: Record<AnatomicalRegion, boolean>;
+  visceralShock: number;
 }
 
 export interface PhysiologySnapshot {
-  regions: Record<
-    AnatomicalRegion,
-    {
-      integrity: number;
-      fractured: boolean;
-      bleedRateMlPerSec: number;
-      prosthetic: boolean;
-    }
-  >;
+  regions: Record<AnatomicalRegion, LimbPhysiologyState>;
   bloodVolumeMl: number;
   maxBloodVolumeMl: number;
   bloodFraction: number;
   bleedRateMlPerSec: number;
+  arterialBleedRateMlPerSec: number;
+  venousBleedRateMlPerSec: number;
   totalBloodLostMl: number;
   cnsShock: number;
   peakHeadG: number;
@@ -131,7 +171,10 @@ export interface PhysiologySnapshot {
   lastHeadRotAccelRadS2: number;
   consciousness: number;
   stress: number;
+  composure: number;
   concussionTimer: number;
+  visceralShock: number;
+  visceralKnockdownTimer: number;
   hemorrhagicCollapse: boolean;
   cnsKnockout: boolean;
   structuralCollapse: boolean;
@@ -147,8 +190,10 @@ export interface PhysiologyState {
   bloodVolumeMl: number;
   /** Normalized bloodFraction = bloodVolumeMl / maxBloodVolumeMl in [0..1] */
   bloodFraction: number;
-  /** Total active blood loss rate in mL/s */
+  /** Total active Poiseuille-scaled blood loss rate in mL/s */
   bleedRateMlPerSec: number;
+  arterialBleedRateMlPerSec: number;
+  venousBleedRateMlPerSec: number;
   /** Cumulative blood lost in mL this bout */
   totalBloodLostMl: number;
   /** Acute neurological/concussion shock in [0..1]; >= 0.92 triggers CNS_KNOCKOUT */
@@ -159,18 +204,21 @@ export interface PhysiologyState {
   lastHeadG: number;
   /** Most recent head rotational acceleration (rad/s^2) */
   lastHeadRotAccelRadS2: number;
-  /** Read-only derived fighting consciousness in [0..1] (from bloodFraction & cnsShock; ZERO HP counter) */
+  /** Read-only derived fighting consciousness in [0, 1] (from bloodFraction & cnsShock; ZERO HP counter) */
   consciousness: number;
-  /** Pillar 2 failure: bloodFraction < 0.50 */
+  /** Pillar 2 failure: bloodFraction < 0.62 */
   hemorrhagicCollapse: boolean;
   /** Pillar 3 failure: cnsShock >= 0.92 */
   cnsKnockout: boolean;
-  /** Pillar 1 failure: both legs failed or spine/neck/torso catastrophic structural failure */
+  /** Pillar 1 failure: both legs failed or spine/neck/chest catastrophic structural failure */
   structuralCollapse: boolean;
   /** Active incapacitation cause */
   incapacitationReason: IncapacitationReason;
   stress: number; // [0..1], 0.20..0.65 moderate adrenaline boost, > 0.70 extreme stress
+  composure: number; // [0..1], threat stress moderation
   concussionTimer: number; // seconds remaining of acute post-concussion impairment
+  visceralShock: number; // [0..1] autonomic abdominal / solar-plexus shock
+  visceralKnockdownTimer: number; // seconds remaining of temporary visceral knockdown
   conditions: AnatomicalCondition[];
   lacerationCount: number;
   bleedStarted: boolean;
@@ -184,10 +232,14 @@ export interface TraumaInput {
   /** Physical impact trauma severity / kinetic intensity (NOT an HP decrement!) */
   damage: number;
   impulse: number;
+  impactEnergyJ?: number;
   armorRating: number;
+  armorMaterial?: ArmorMaterialProfile;
   boneFragility: number;
   isMaceHead?: boolean;
   isSpearhead?: boolean;
+  isPaddedGlove?: boolean;
+  isBareFist?: boolean;
   /** Head linear G-force (computed by damage.ts on head strikes) */
   headG?: number;
   /** Head rotational acceleration in rad/s^2 */
@@ -196,6 +248,9 @@ export interface TraumaInput {
   cnsShockDelta?: number;
   /** Head rigid-body mass in kg for fallback kinematics */
   headMassKg?: number;
+  contactPoint?: Vec3;
+  headCenterPos?: Vec3;
+  impulseVector?: Vec3;
 }
 
 export interface TraumaOutcome {
@@ -213,24 +268,21 @@ export interface TraumaOutcome {
   cnsKnockoutNow: boolean;
   structuralCollapseNow: boolean;
   hemorrhagicCollapseNow: boolean;
+  visceralKnockdownNow: boolean;
+  stumpShockTransferred: boolean;
+  stumpStaggerScale: number;
 }
 
-const REGION_FRACTURE_THRESHOLD: Record<AnatomicalRegion, number> = {
-  armR: 13.5,
-  armL: 13.5,
-  legR: 16.5,
-  legL: 16.5,
-  head: 15.5,
-  torso: 23.0,
-};
-
-const REGION_VITAL_BLEED_FACTOR: Record<AnatomicalRegion, number> = {
-  head: 1.55,
-  torso: 1.35,
-  armR: 0.45,
-  armL: 0.45,
-  legR: 0.78,
-  legL: 0.78,
+const REGION_BONE_YIELD_J: Record<AnatomicalRegion, number> = {
+  clavicleL: 52,
+  clavicleR: 52,
+  armR: 72,
+  armL: 72,
+  head: 85,
+  legR: 105,
+  legL: 105,
+  chest: 115,
+  abdomen: 150,
 };
 
 export const JOINT_ROM_BOUNDS: Record<JointName, readonly [number, number]> = {
@@ -293,14 +345,17 @@ export function bodyPartToRegion(part: BodyPartName | 'torso'): AnatomicalRegion
       return 'legL';
     case 'head':
       return 'head';
-    case 'chest':
-    case 'abdomen':
     case 'clavicleL':
+      return 'clavicleL';
     case 'clavicleR':
+      return 'clavicleR';
+    case 'abdomen':
     case 'pelvis':
+      return 'abdomen';
+    case 'chest':
     case 'torso':
     default:
-      return 'torso';
+      return 'chest';
   }
 }
 
@@ -324,35 +379,37 @@ export function jointToRegion(joint: JointName): AnatomicalRegion {
       return 'legL';
     case 'neck':
       return 'head';
-    case 'spine':
-    case 'thoracicSpine':
     case 'clavicleL':
+      return 'clavicleL';
     case 'clavicleR':
+      return 'clavicleR';
+    case 'spine':
+      return 'abdomen';
+    case 'thoracicSpine':
     default:
-      return 'torso';
+      return 'chest';
   }
 }
 
 /**
  * Evaluates Pillar 1 (Structural Failure):
  *  - Both legs fractured or structurally destroyed (unable to stand)
- *  - Catastrophic neck/skull or torso structural crush
- * Light or even severe forearm/single-arm injuries NEVER cause structural collapse!
+ *  - Catastrophic neck/skull or thoracic structural crush
  */
 export function evaluateStructuralCollapse(phys: PhysiologyState): boolean {
-  const { legL, legR, torso, head } = phys.regions;
+  const { legL, legR, chest, head } = phys.regions;
   const legLFailed = !legL.prosthetic && (legL.fractured || legL.integrity <= 0.15);
   const legRFailed = !legR.prosthetic && (legR.fractured || legR.integrity <= 0.15);
   if (legLFailed && legRFailed) return true;
 
-  const spineOrTorsoCrushed = torso.fractured && torso.integrity <= 0.12;
+  const spineOrChestCrushed = chest.fractured && chest.integrity <= 0.12;
   const neckOrSkullCrushed = head.fractured && head.integrity <= 0.12;
-  return spineOrTorsoCrushed || neckOrSkullCrushed;
+  return spineOrChestCrushed || neckOrSkullCrushed;
 }
 
 /**
  * Strictly derived fighting consciousness in [0, 1] computed solely from
- * Hemodynamic bloodFraction and Neurological cnsShock (ZERO decrementing HP counter!).
+ * Hemodynamic bloodFraction (0.62..0.85 ATLS window), Neurological cnsShock, and acute visceral incapacitation.
  */
 export function computeConsciousness(phys: PhysiologyState): number {
   if (
@@ -363,12 +420,14 @@ export function computeConsciousness(phys: PhysiologyState): number {
     return 0;
   }
   const bloodClarity = clamp(
-    (phys.bloodFraction - HEMORRHAGIC_COLLAPSE_FRACTION) / (0.82 - HEMORRHAGIC_COLLAPSE_FRACTION),
+    (phys.bloodFraction - HEMORRHAGIC_COLLAPSE_FRACTION) /
+      (HEMODYNAMIC_STRESS_FRACTION - HEMORRHAGIC_COLLAPSE_FRACTION),
     0,
     1,
   );
   const cnsClarity = clamp(1 - phys.cnsShock / CNS_KNOCKOUT_THRESHOLD, 0, 1);
-  return clamp(Math.min(bloodClarity, cnsClarity), 0, 1);
+  const base = clamp(Math.min(bloodClarity, cnsClarity), 0, 1);
+  return phys.visceralKnockdownTimer > 0.05 ? Math.min(base, 0.45) : base;
 }
 
 export function resolveIncapacitationReason(phys: PhysiologyState): IncapacitationReason {
@@ -406,6 +465,13 @@ export function syncDerivedPhysiologyFlags(phys: PhysiologyState): void {
   phys.consciousness = computeConsciousness(phys);
 }
 
+export function computeInitialBoutStress(
+  encounterThreat: number,
+  composure = DEFAULT_COMPOSURE,
+): number {
+  return clamp(Math.max(0, encounterThreat) * (1 - clamp(composure, 0, 1)), 0, 0.95);
+}
+
 export function cloneAnatomicalConditions(
   conditions?: AnatomicalCondition[] | null,
 ): AnatomicalCondition[] {
@@ -424,6 +490,9 @@ export function cloneInitialPhysiology(
         regionsCopy[r] = { ...init.regions[r] };
       }
     }
+    if (init.regions.torso) {
+      regionsCopy.torso = { ...init.regions.torso };
+    }
   }
   return {
     regions: init.regions ? regionsCopy : undefined,
@@ -431,9 +500,13 @@ export function cloneInitialPhysiology(
     bloodFraction: init.bloodFraction,
     bloodVolume: init.bloodVolume,
     bleedRateMlPerSec: init.bleedRateMlPerSec,
+    arterialBleedRateMlPerSec: init.arterialBleedRateMlPerSec,
+    venousBleedRateMlPerSec: init.venousBleedRateMlPerSec,
     bleedRate: init.bleedRate,
     cnsShock: init.cnsShock,
     stress: init.stress,
+    composure: init.composure,
+    encounterThreat: init.encounterThreat,
     concussionTimer: init.concussionTimer,
     conditions: init.conditions ? cloneAnatomicalConditions(init.conditions) : undefined,
   };
@@ -443,9 +516,12 @@ export function createPhysiologyState(
   initial?: InitialPhysiologyConfig,
   profileConditions?: AnatomicalCondition[],
   massKg = 75,
+  options?: { composure?: number; encounterThreat?: number },
 ): PhysiologyState {
   const safeMass = Math.max(25, Number.isFinite(massKg) ? massKg : 75);
   const maxBloodVolumeMl = safeMass * BLOOD_ML_PER_KG;
+  const volScale = maxBloodVolumeMl / 5250;
+  const maxAllowedBleed = MAX_CARDIAC_BLEED_ML_PER_SEC * volScale;
 
   const mergedConditions: AnatomicalCondition[] = [
     ...cloneAnatomicalConditions(profileConditions),
@@ -455,50 +531,15 @@ export function createPhysiologyState(
   const prostheticRegions = new Set<AnatomicalRegion>();
   for (const cond of mergedConditions) {
     if (cond.kind === 'prosthetic') {
-      if (cond.region) prostheticRegions.add(cond.region);
-      else if (cond.joint) prostheticRegions.add(jointToRegion(cond.joint));
+      if (cond.region) {
+        const reg =
+          (cond.region as string) === 'torso' ? 'chest' : cond.region;
+        prostheticRegions.add(reg);
+      } else if (cond.joint) {
+        prostheticRegions.add(jointToRegion(cond.joint));
+      }
     }
   }
-
-  const makeRegion = (r: AnatomicalRegion): LimbPhysiologyState => {
-    const initR = initial?.regions?.[r];
-    const prosthetic = prostheticRegions.has(r);
-    const regionBleedMl =
-      initR?.bleedRateMlPerSec !== undefined
-        ? Math.max(0, initR.bleedRateMlPerSec)
-        : initR?.bleedContribution !== undefined
-          ? Math.max(0, initR.bleedContribution * maxBloodVolumeMl)
-          : 0;
-    return {
-      integrity: clamp(initR?.integrity ?? 1.0, 0, 1),
-      fractured: prosthetic ? false : Boolean(initR?.fractured),
-      bleedRateMlPerSec: prosthetic ? 0 : regionBleedMl,
-      prosthetic,
-    };
-  };
-
-  const regions: Record<AnatomicalRegion, LimbPhysiologyState> = {
-    armR: makeRegion('armR'),
-    armL: makeRegion('armL'),
-    legR: makeRegion('legR'),
-    legL: makeRegion('legL'),
-    torso: makeRegion('torso'),
-    head: makeRegion('head'),
-  };
-
-  let sumBleedMl = 0;
-  for (const r of ANATOMICAL_REGIONS) {
-    sumBleedMl += regions[r].bleedRateMlPerSec;
-  }
-
-  const explicitBleedMl =
-    initial?.bleedRateMlPerSec !== undefined
-      ? Math.max(0, initial.bleedRateMlPerSec)
-      : initial?.bleedRate !== undefined
-        ? Math.max(0, initial.bleedRate * maxBloodVolumeMl)
-        : 0;
-  const maxAllowedBleed = maxBloodVolumeMl * 0.25;
-  const bleedRateMlPerSec = clamp(Math.max(sumBleedMl, explicitBleedMl), 0, maxAllowedBleed);
 
   const initialBloodMl =
     initial?.bloodVolumeMl !== undefined
@@ -508,9 +549,107 @@ export function createPhysiologyState(
         : initial?.bloodVolume !== undefined
           ? clamp(initial.bloodVolume, 0, 1) * maxBloodVolumeMl
           : maxBloodVolumeMl;
-
   const bloodFraction = clamp(initialBloodMl / maxBloodVolumeMl, 0, 1);
+  const pressureScale = Math.pow(Math.max(0.1, bloodFraction), 1.5);
+
+  const makeRegion = (r: AnatomicalRegion): LimbPhysiologyState => {
+    const initR =
+      initial?.regions?.[r] ?? (r === 'chest' ? initial?.regions?.torso : undefined);
+    const prosthetic = prostheticRegions.has(r);
+    const integrity = clamp(initR?.integrity ?? 1.0, 0, 1);
+    const softTissueIntegrity = clamp(initR?.softTissueIntegrity ?? integrity, 0, 1);
+    const regionBleedTotal =
+      initR?.bleedRateMlPerSec !== undefined
+        ? Math.max(0, initR.bleedRateMlPerSec)
+        : initR?.bleedContribution !== undefined
+          ? Math.max(0, initR.bleedContribution * maxBloodVolumeMl)
+          : 0;
+    const regionArt = prosthetic
+      ? 0
+      : initR?.arterialBleedRateMlPerSec !== undefined
+        ? Math.max(0, initR.arterialBleedRateMlPerSec)
+        : regionBleedTotal >= 15
+          ? regionBleedTotal
+          : 0;
+    const regionVen = prosthetic
+      ? 0
+      : initR?.venousBleedRateMlPerSec !== undefined
+        ? Math.max(0, initR.venousBleedRateMlPerSec)
+        : initR?.arterialBleedRateMlPerSec === undefined && regionBleedTotal < 15
+          ? regionBleedTotal
+          : 0;
+    return {
+      integrity,
+      softTissueIntegrity,
+      fractured: prosthetic ? false : Boolean(initR?.fractured),
+      arterialBleedRateMlPerSec: regionArt,
+      venousBleedRateMlPerSec: regionVen,
+      bleedRateMlPerSec: (regionArt + regionVen) * pressureScale,
+      hasOpenWound: prosthetic ? false : Boolean(initR?.hasOpenWound || regionArt + regionVen > 0),
+      prosthetic,
+    };
+  };
+
+  const regions: Record<AnatomicalRegion, LimbPhysiologyState> = {
+    head: makeRegion('head'),
+    chest: makeRegion('chest'),
+    abdomen: makeRegion('abdomen'),
+    clavicleL: makeRegion('clavicleL'),
+    clavicleR: makeRegion('clavicleR'),
+    armL: makeRegion('armL'),
+    armR: makeRegion('armR'),
+    legL: makeRegion('legL'),
+    legR: makeRegion('legR'),
+  };
+
+  let sumArtMl = 0;
+  let sumVenMl = 0;
+  for (const r of ANATOMICAL_REGIONS) {
+    sumArtMl += regions[r].arterialBleedRateMlPerSec;
+    sumVenMl += regions[r].venousBleedRateMlPerSec;
+  }
+
+  const explicitTotalMl =
+    initial?.bleedRateMlPerSec !== undefined
+      ? Math.max(0, initial.bleedRateMlPerSec)
+      : initial?.bleedRate !== undefined
+        ? Math.max(0, initial.bleedRate * maxBloodVolumeMl)
+        : 0;
+  const rawArtMl =
+    initial?.arterialBleedRateMlPerSec !== undefined
+      ? Math.max(0, initial.arterialBleedRateMlPerSec)
+      : sumArtMl > 0
+        ? sumArtMl
+        : explicitTotalMl >= 15
+          ? explicitTotalMl
+          : 0;
+  const rawVenMl =
+    initial?.venousBleedRateMlPerSec !== undefined
+      ? Math.max(0, initial.venousBleedRateMlPerSec)
+      : sumVenMl > 0
+        ? sumVenMl
+        : explicitTotalMl > 0 && explicitTotalMl < 15
+          ? explicitTotalMl
+          : 0;
+
+  const arterialBleedRateMlPerSec = clamp(rawArtMl, 0, maxAllowedBleed);
+  const venousBleedRateMlPerSec = clamp(
+    rawVenMl,
+    0,
+    Math.max(0, maxAllowedBleed - arterialBleedRateMlPerSec),
+  );
+  const bleedRateMlPerSec = (arterialBleedRateMlPerSec + venousBleedRateMlPerSec) * pressureScale;
   const cnsShock = clamp(initial?.cnsShock ?? 0, 0, 1);
+
+  const composure = clamp(initial?.composure ?? options?.composure ?? DEFAULT_COMPOSURE, 0, 1);
+  const encounterThreat = Math.max(
+    0,
+    initial?.encounterThreat ?? options?.encounterThreat ?? 0,
+  );
+  const initialStress =
+    initial?.stress !== undefined
+      ? clamp(initial.stress, 0, 1)
+      : computeInitialBoutStress(encounterThreat, composure);
 
   const state: PhysiologyState = {
     regions,
@@ -518,6 +657,8 @@ export function createPhysiologyState(
     bloodVolumeMl: initialBloodMl,
     bloodFraction,
     bleedRateMlPerSec,
+    arterialBleedRateMlPerSec,
+    venousBleedRateMlPerSec,
     totalBloodLostMl: Math.max(0, maxBloodVolumeMl - initialBloodMl),
     cnsShock,
     peakHeadG: 0,
@@ -528,13 +669,16 @@ export function createPhysiologyState(
     cnsKnockout: cnsShock >= CNS_KNOCKOUT_THRESHOLD,
     structuralCollapse: false,
     incapacitationReason: 'NONE',
-    stress: clamp(initial?.stress ?? 0, 0, 1),
+    stress: initialStress,
+    composure,
     concussionTimer: Math.max(0, initial?.concussionTimer ?? 0),
+    visceralShock: 0,
+    visceralKnockdownTimer: 0,
     conditions: mergedConditions,
-    lacerationCount: bleedRateMlPerSec > 5 ? 1 : 0,
-    bleedStarted: bleedRateMlPerSec > 5,
+    lacerationCount: arterialBleedRateMlPerSec + venousBleedRateMlPerSec > 5 ? 1 : 0,
+    bleedStarted: arterialBleedRateMlPerSec + venousBleedRateMlPerSec > 5,
     criticalBleedEmitted:
-      bleedRateMlPerSec >= maxBloodVolumeMl * 0.035 ||
+      arterialBleedRateMlPerSec >= 35 * volScale ||
       bloodFraction < HEMODYNAMIC_SEVERE_FRACTION,
     tremorPhase: 0,
   };
@@ -746,11 +890,11 @@ export function computeStressTremorEuler(
 }
 
 /**
- * Hemodynamic motor performance multiplier from real bloodFraction:
- *  - >= 0.75: 1.00 (compensated)
- *  - 0.62..0.75: 0.62..1.00 (elevated stress & torque degradation)
- *  - 0.50..0.62: 0.28..0.62 (severe motor/vision impairment)
- *  - < 0.50: 0.03 (HEMORRHAGIC_COLLAPSE)
+ * Hemodynamic motor performance multiplier from clinical ATLS bloodFraction:
+ *  - >= 0.85: 1.00 (ATLS Class I compensated)
+ *  - 0.70..0.85: 0.62..1.00 (ATLS Class II hemodynamic stress)
+ *  - 0.62..0.70: 0.28..0.62 (ATLS Class III severe motor/vision impairment)
+ *  - < 0.62: 0.03 (HEMORRHAGIC_COLLAPSE — hypovolemic syncope)
  */
 export function computeBloodPerformanceFactor(bloodFraction: number): number {
   const b = clamp(bloodFraction, 0, 1);
@@ -770,7 +914,7 @@ export function computeBloodPerformanceFactor(bloodFraction: number): number {
 
 /**
  * Effective active torque capacity multiplier a_cap in [0.03..1.18] for a given anatomical region,
- * combining localized limb integrity, bone fracture penalty (-70%), progressive hemodynamic blood loss,
+ * combining localized limb integrity, bone fracture penalty, visceral shock, blood loss,
  * CNS concussion shock dip, and adrenaline focus boost.
  */
 export function computeRegionActivationCap(
@@ -789,19 +933,82 @@ export function computeRegionActivationCap(
       : phys.concussionTimer > 0.02
         ? 0.82
         : 1.0;
+  const visceralFactor = phys.visceralKnockdownTimer > 0.05 ? 0.18 : 1.0;
 
-  // Limb integrity scaling: 1.0 -> 1.0, 0.5 -> 0.72, 0.1 -> 0.44
   const integrityFactor = rState.prosthetic
     ? 1.0
     : clamp(0.38 + 0.62 * rState.integrity, 0.28, 1.0);
-  // Bone fracture immediately cuts active limb torque by 70%
-  const fractureFactor = rState.fractured ? 0.3 : 1.0;
+  // Clavicle fracture cuts torque by 60% (0.40x); long bones/core cut by 70% (0.30x)
+  const fractureFactor = rState.fractured
+    ? region === 'clavicleL' || region === 'clavicleR'
+      ? 0.4
+      : 0.3
+    : 1.0;
 
   return clamp(
-    integrityFactor * fractureFactor * bloodFactor * cnsFactor * adrenaline.torqueMultiplier,
+    integrityFactor *
+      fractureFactor *
+      bloodFactor *
+      cnsFactor *
+      visceralFactor *
+      adrenaline.torqueMultiplier,
     0.03,
     1.18,
   );
+}
+
+/**
+ * Joint-level activation cap: routes clavicle fractures cleanly to drop both the clavicle
+ * and attached shoulder torque ceilings by -60%.
+ */
+export function computeJointActivationCap(
+  phys: PhysiologyState,
+  joint: JointName,
+): number {
+  let cap = computeRegionActivationCap(phys, jointToRegion(joint));
+  if (joint === 'shoulderR' && phys.regions.clavicleR.fractured) {
+    cap *= 0.4;
+  } else if (joint === 'shoulderL' && phys.regions.clavicleL.fractured) {
+    cap *= 0.4;
+  }
+  return clamp(cap, 0.03, 1.18);
+}
+
+/**
+ * Lee et al. (2019): +20% metabolic gait cost per prosthetic lower limb.
+ */
+export function computeProstheticLocomotionMultiplier(phys: PhysiologyState): number {
+  const legProsthetics =
+    (phys.regions.legL.prosthetic ? 1 : 0) + (phys.regions.legR.prosthetic ? 1 : 0);
+  return 1 + 0.2 * legProsthetics;
+}
+
+/**
+ * Stress-induced analgesia dampens acute pain-flinch stagger on superficial non-fracturing
+ * cuts by up to 45% when stress >= 0.25, leaving fractures, concussions, and visceral shock unmasked.
+ */
+export function computeAnalgesiaStaggerMultiplier(
+  phys: PhysiologyState,
+  outcome: TraumaOutcome,
+  hitType: HitType,
+): number {
+  if (phys.stress < 0.25) return 1.0;
+  if (hitType !== 'CUT' && hitType !== 'THRUST') return 1.0;
+  const rState = phys.regions[outcome.region];
+  if (
+    outcome.fracturedNow ||
+    rState.fractured ||
+    rState.softTissueIntegrity <= 0.55 ||
+    outcome.concussedNow ||
+    outcome.cnsKnockoutNow ||
+    outcome.visceralKnockdownNow ||
+    phys.concussionTimer > 0.05 ||
+    phys.cnsShock > 0.18
+  ) {
+    return 1.0;
+  }
+  const stressT = clamp((phys.stress - 0.25) / 0.55, 0, 1);
+  return 1.0 - 0.45 * stressT;
 }
 
 export function computeEffectiveReactionDelayMs(
@@ -838,7 +1045,7 @@ export function computeLegMobilityFactors(phys: PhysiologyState): {
   rightPushScale: number;
   limpAsymmetry: number; // [-1..1], negative = limping on left, positive = limping on right
 } {
-  if (isPhysiologicallyIncapacitated(phys)) {
+  if (isPhysiologicallyIncapacitated(phys) || phys.visceralKnockdownTimer > 0.05) {
     return { speedScale: 0.08, leftPushScale: 0.05, rightPushScale: 0.05, limpAsymmetry: 0 };
   }
 
@@ -863,9 +1070,10 @@ export function computeLegMobilityFactors(phys: PhysiologyState): {
 export function isLeftArmFunctionalForGrip(phys?: PhysiologyState | null): boolean {
   if (!phys) return true;
   if (isPhysiologicallyIncapacitated(phys)) return false;
+  if (phys.visceralKnockdownTimer > 0.05) return false;
   const armL = phys.regions.armL;
   if (armL.prosthetic) return false;
-  return !armL.fractured && armL.integrity > 0.35;
+  return !armL.fractured && !phys.regions.clavicleL.fractured && armL.integrity > 0.35;
 }
 
 export function addStressSpike(phys: PhysiologyState, delta: number): void {
@@ -874,8 +1082,8 @@ export function addStressSpike(phys: PhysiologyState, delta: number): void {
 }
 
 /**
- * Computes head linear G-force, rotational acceleration (rad/s^2), and acute CNS shock delta
- * for any impact on the head — penetrates helmets & boxing gloves via real inertial momentum transfer!
+ * Contact-point 3D rotational torque (r x J_imp) + material-honest pulse duration CNS shock.
+ * Brain tissue BrIC shear is independent of skull boneFragility; onset ~45 g linear or ~3,500 rad/s^2 rotational.
  */
 export function computeHeadShockFromImpact(params: {
   hitType: HitType;
@@ -883,54 +1091,103 @@ export function computeHeadShockFromImpact(params: {
   impulse: number;
   damage: number;
   armorRating: number;
-  boneFragility: number;
+  armorMaterial?: ArmorMaterialProfile;
+  boneFragility?: number;
   isMaceHead?: boolean;
+  isPaddedGlove?: boolean;
+  isBareFist?: boolean;
+  isEnvironmental?: boolean;
   headMassKg?: number;
+  contactPoint?: Vec3;
+  headCenterPos?: Vec3;
+  impulseVector?: Vec3;
 }): { headG: number; headRotAccelRadS2: number; cnsShockDelta: number } {
   const headMass = Math.max(2.5, params.headMassKg ?? 4.8);
   const armor = clamp(params.armorRating, 0, 0.98);
-  const fragility = clamp(params.boneFragility || 1.0, 0.5, 2.2);
-  const isBlunt = Boolean(params.isMaceHead) || params.hitType === 'BLUNT';
-  const estSpeed = params.impactSpeed ?? Math.max(2.0, params.impulse * 0.36);
-
-  // Helmets prevent lacerations, NOT inertial head acceleration (mace/blunt transmits ~78–90% momentum!)
-  const linTransfer = params.isMaceHead
-    ? 1 - armor * 0.16
-    : isBlunt
-      ? 1 - armor * 0.22
-      : params.hitType === 'ARMOR_DEFLECT'
-        ? 0.45
-        : 1 - armor * 0.45;
-  const rotTransfer = params.isMaceHead
-    ? 1 - armor * 0.1
-    : isBlunt
-      ? 1 - armor * 0.15
-      : 0.65;
-
-  const dtImpact = params.isMaceHead
-    ? 0.0075
-    : params.hitType === 'BLUNT'
-      ? 0.0105
-      : 0.0095;
-
-  const rawImpulse = Math.max(
-    params.impulse,
-    estSpeed * (params.isMaceHead ? 2.5 : isBlunt ? 1.85 : 1.35),
+  const paddingFactor = clamp(
+    params.armorMaterial?.paddingFactor ?? armor * 0.45,
+    0,
+    0.85,
   );
+  const isBlunt =
+    Boolean(params.isMaceHead) ||
+    params.hitType === 'BLUNT' ||
+    params.hitType === 'FLAT_SLAP';
+
+  const baseDtImpact = params.isPaddedGlove
+    ? 0.018
+    : params.isBareFist
+      ? 0.006
+      : params.isMaceHead ||
+          params.isEnvironmental ||
+          params.hitType === 'FLAT_SLAP' ||
+          params.hitType === 'CUT' ||
+          params.hitType === 'THRUST' ||
+          params.hitType === 'ARMOR_DEFLECT'
+        ? 0.003
+        : 0.0035;
+  const dtImpact = baseDtImpact * (1 + paddingFactor * 1.4);
+
+  const hasExplicitLeverImpulse =
+    Boolean(params.contactPoint && params.headCenterPos) &&
+    params.impulse > 0 &&
+    params.impactSpeed === undefined;
+  const estSpeed = params.impactSpeed ?? Math.max(1.5, params.impulse * 0.36);
+  const rawImpulse = hasExplicitLeverImpulse
+    ? params.impulse
+    : Math.max(
+        params.impulse,
+        estSpeed * (params.isMaceHead ? 1.8 : isBlunt ? 1.25 : 0.95),
+      );
+
+  const linTransfer = params.isMaceHead
+    ? 1 - paddingFactor * 0.25
+    : isBlunt
+      ? 1 - paddingFactor * 0.3
+      : params.hitType === 'ARMOR_DEFLECT'
+        ? 0.42
+        : 1 - paddingFactor * 0.4;
+  const rotTransfer = params.isMaceHead
+    ? 1 - paddingFactor * 0.16
+    : isBlunt
+      ? 1 - paddingFactor * 0.2
+      : 0.72;
+
   const effImpulse = rawImpulse * linTransfer;
   const linearAccelMS2 = effImpulse / (headMass * dtImpact);
   const headG = linearAccelMS2 / 9.81;
 
-  // Rotational whiplash acceleration: torque = F_tangential * leverArm / I_head
-  const leverArmM = 0.085;
   const headInertia = headMass * 0.0046;
-  const headRotAccelRadS2 =
-    (rawImpulse * rotTransfer * leverArmM) / (headInertia * dtImpact);
+  let headRotAccelRadS2: number;
+  if (params.contactPoint && params.headCenterPos) {
+    const rawLever = subVec3(params.contactPoint, params.headCenterPos);
+    const leverLen = lenVec3(rawLever);
+    const clampedLever =
+      leverLen > 0.14
+        ? {
+            x: (rawLever.x / leverLen) * 0.14,
+            y: (rawLever.y / leverLen) * 0.14,
+            z: (rawLever.z / leverLen) * 0.14,
+          }
+        : rawLever;
+    const jDir =
+      params.impulseVector && lenVec3(params.impulseVector) > 1e-4
+        ? normalizeVec3(params.impulseVector)
+        : leverLen > 1e-4
+          ? normalizeVec3({ x: -clampedLever.x, y: -clampedLever.y, z: -clampedLever.z })
+          : { x: 0, y: 0, z: -1 };
+    const jMag = rawImpulse * rotTransfer;
+    const jVec: Vec3 = { x: jDir.x * jMag, y: jDir.y * jMag, z: jDir.z * jMag };
+    const torqueImpulse = crossVec3(clampedLever, jVec);
+    headRotAccelRadS2 = lenVec3(torqueImpulse) / (headInertia * dtImpact);
+  } else {
+    headRotAccelRadS2 = (rawImpulse * rotTransfer * 0.055) / (headInertia * dtImpact);
+  }
 
-  // Acute CNS shock onset above ~18 g linear or ~1,800 rad/s^2 rotational
-  const gTerm = Math.max(0, (headG - 18) / 70);
-  const rotTerm = Math.max(0, (headRotAccelRadS2 - 1800) / 8600);
-  const combined = (gTerm * 0.58 + rotTerm * 0.62) * (0.86 + 0.14 * fragility);
+  // Clinical concussion onset (~45g linear OR ~3,500 rad/s^2 rotational); independent of skull boneFragility
+  const gTerm = Math.max(0, (headG - 45) / 50);
+  const rotTerm = Math.max(0, (headRotAccelRadS2 - 3500) / 4000);
+  const combined = 0.3 * gTerm + 0.7 * rotTerm + 0.25 * Math.max(gTerm, rotTerm);
   const cnsShockDelta = combined > 0.03 ? clamp(combined, 0, 1.0) : 0;
 
   return { headG, headRotAccelRadS2, cnsShockDelta };
@@ -960,6 +1217,7 @@ export function applyTraumaToPhysiology(
   let cnsKnockoutNow = false;
   let structuralCollapseNow = false;
   let hemorrhagicCollapseNow = false;
+  let visceralKnockdownNow = false;
 
   if (dmg <= 0.1 && imp <= 1.0 && (input.headG ?? 0) < 15) {
     return {
@@ -977,14 +1235,23 @@ export function applyTraumaToPhysiology(
       cnsKnockoutNow,
       structuralCollapseNow,
       hemorrhagicCollapseNow,
+      visceralKnockdownNow,
+      stumpShockTransferred: false,
+      stumpStaggerScale: 0,
     };
   }
 
-  // Adrenaline stress spike on receiving any real combat trauma
-  addStressSpike(phys, clamp(dmg * 0.0085 + imp * 0.006, 0.03, 0.28));
-
-  // Prosthetic limb absorbs mechanical impacts without biological fracture or bleeding
+  // Prosthetic limb absorbs mechanical impacts without biological fracture or bleeding;
+  // heavy blunt impulses (> 6 N·s) transfer 35% shock as stump stress/stagger.
   if (rState.prosthetic) {
+    const isBluntImpact =
+      input.hitType === 'BLUNT' ||
+      input.hitType === 'FLAT_SLAP' ||
+      Boolean(input.isMaceHead);
+    const stumpShockTransferred = isBluntImpact && imp > 6;
+    if (stumpShockTransferred) {
+      addStressSpike(phys, clamp((dmg * 0.0085 + imp * 0.009) * 0.35, 0.02, 0.16));
+    }
     return {
       region,
       integrityDelta: 0,
@@ -1000,30 +1267,59 @@ export function applyTraumaToPhysiology(
       cnsKnockoutNow: false,
       structuralCollapseNow: false,
       hemorrhagicCollapseNow: false,
+      visceralKnockdownNow: false,
+      stumpShockTransferred,
+      stumpStaggerScale: stumpShockTransferred ? 0.35 : 0,
     };
   }
+
+  // Adrenaline stress spike on receiving any real biological trauma
+  addStressSpike(phys, clamp(dmg * 0.0085 + imp * 0.006, 0.03, 0.28));
 
   const prevStructural = phys.structuralCollapse;
   const prevCnsKO = phys.cnsKnockout;
   const prevHemorrhagic = phys.hemorrhagicCollapse;
 
-  // 1. Pillar 1 — Localized limb structural integrity degradation (NEVER decrements global HP!)
+  // 1. Localized soft-tissue integrity degradation (decoupled from bone fracture)
   const traumaScale =
-    input.hitType === 'BLUNT' ? 0.015 : input.hitType === 'THRUST' ? 0.013 : 0.014;
+    input.hitType === 'BLUNT' ? 0.014 : input.hitType === 'THRUST' ? 0.013 : 0.014;
   integrityDelta = clamp(
-    (dmg * traumaScale + imp * 0.004) * (0.75 + 0.25 * fragility),
+    (dmg * traumaScale + imp * 0.004) * (0.85 + 0.15 * fragility),
     0.01,
     0.65,
   );
+  rState.softTissueIntegrity = clamp(rState.softTissueIntegrity - integrityDelta, 0.05, 1.0);
   rState.integrity = clamp(rState.integrity - integrityDelta, 0.05, 1.0);
+  if ((input.hitType === 'CUT' || input.hitType === 'THRUST') && dmg >= 10 && armor < 0.75) {
+    rState.hasOpenWound = true;
+  }
 
-  // Bone fracture check (blunt, mace, or high-impulse heavy impacts scaled by 1/boneFragility)
+  // Single-impact bone yield energy check (ZERO integrity <= 0.22 hallucinated fractures!)
+  const bluntMat = input.armorMaterial ?? armorScalarToMaterial(armor);
+  const estMass = input.isMaceHead ? 1.65 : 1.35;
+  const estVel = Math.max(1.5, imp / (input.isMaceHead ? 1.45 : 1.35));
+  const rawEnergyJ =
+    input.impactEnergyJ ?? 0.5 * estMass * estVel * estVel + dmg * 1.4;
   if (!rState.fractured) {
-    const baseThresh = REGION_FRACTURE_THRESHOLD[region];
-    const effectiveThresh = baseThresh / fragility;
-    const bluntMult = input.isMaceHead ? 1.45 : input.hitType === 'BLUNT' ? 1.25 : 0.85;
-    const fractureScore = (imp * 0.82 + dmg * 0.34) * bluntMult * (1 - armor * 0.28);
-    if (fractureScore >= effectiveThresh || rState.integrity <= 0.22) {
+    const armorFactor = (1 - bluntMat.bluntResist * 0.55) * (1 - bluntMat.paddingFactor * 0.35);
+    const typeBoneCoupling = input.isMaceHead
+      ? 1.65
+      : input.hitType === 'BLUNT'
+        ? 1.2
+        : input.hitType === 'CUT'
+          ? rawEnergyJ >= 55 && imp >= 10
+            ? 0.85
+            : 0
+          : input.hitType === 'THRUST'
+            ? rawEnergyJ >= 120
+              ? 0.25
+              : 0
+            : input.hitType === 'FLAT_SLAP'
+              ? 0.55
+              : 0;
+    const boneLoadJ = rawEnergyJ * typeBoneCoupling * armorFactor;
+    const boneYieldJ = REGION_BONE_YIELD_J[region] / fragility;
+    if (boneLoadJ >= boneYieldJ) {
       rState.fractured = true;
       rState.integrity = Math.min(rState.integrity, 0.32);
       fracturedNow = true;
@@ -1031,8 +1327,26 @@ export function applyTraumaToPhysiology(
     }
   }
 
-  // 2. Pillar 3 — Neurological / CNS Shock from real head linear G & rotational acceleration
-  //    (penetrates plate helmets & boxing gloves!)
+  // Unarmored abdomen visceral / solar-plexus shock (>= 35 J post-armor triggers 5-10 s knockdown)
+  if (
+    region === 'abdomen' &&
+    (input.hitType === 'BLUNT' || input.hitType === 'FLAT_SLAP' || Boolean(input.isMaceHead))
+  ) {
+    const transmittedEnergyJ =
+      rawEnergyJ * (1 - bluntMat.bluntResist) * (1 - bluntMat.paddingFactor * 0.45);
+    if (transmittedEnergyJ >= 35) {
+      const visceralDelta = clamp(0.68 + (transmittedEnergyJ - 35) * 0.012, 0.68, 1.0);
+      phys.visceralShock = clamp(phys.visceralShock + visceralDelta, 0, 1);
+      addStressSpike(phys, 0.25);
+      if (phys.visceralShock >= 0.65) {
+        const kdDur = clamp(5.0 + (transmittedEnergyJ - 35) * 0.1, 5.0, 10.0);
+        phys.visceralKnockdownTimer = Math.max(phys.visceralKnockdownTimer, kdDur);
+        visceralKnockdownNow = true;
+      }
+    }
+  }
+
+  // 2. Pillar 3 — Neurological / CNS Shock from contact-point rotational & linear kinematics
   if (region === 'head') {
     if (input.headG !== undefined && input.cnsShockDelta !== undefined) {
       headG = input.headG;
@@ -1044,9 +1358,14 @@ export function applyTraumaToPhysiology(
         impulse: imp,
         damage: dmg,
         armorRating: armor,
-        boneFragility: fragility,
+        armorMaterial: input.armorMaterial,
         isMaceHead: input.isMaceHead,
+        isPaddedGlove: input.isPaddedGlove,
+        isBareFist: input.isBareFist,
         headMassKg: input.headMassKg,
+        contactPoint: input.contactPoint,
+        headCenterPos: input.headCenterPos,
+        impulseVector: input.impulseVector,
       });
       headG = kin.headG;
       headRotAccelRadS2 = kin.headRotAccelRadS2;
@@ -1061,7 +1380,7 @@ export function applyTraumaToPhysiology(
 
     if (cnsShockDelta > 0.02) {
       phys.cnsShock = clamp(phys.cnsShock + cnsShockDelta, 0, 1);
-      if (phys.cnsShock >= 0.22 || dmg >= 14 || imp >= 9.5) {
+      if (phys.cnsShock >= 0.18 || headG >= 45 || headRotAccelRadS2 >= 3500) {
         const dur = clamp(1.5 + phys.cnsShock * 2.5, 1.5, 4.0);
         phys.concussionTimer = Math.max(phys.concussionTimer, dur);
         concussedNow = true;
@@ -1074,40 +1393,64 @@ export function applyTraumaToPhysiology(
     }
   }
 
-  // 3. Pillar 2 — Vital Hemodynamic Bleeding (mL/s) from deep unarmored edged cuts & thrusts
-  //    Light grazes (dmg < 14) on forearms NEVER open fatal arterial bleeds!
+  // 3. Pillar 2 — Cardiac-Bounded Arterial & Venous Bleeding (mL/s)
   const isEdged = input.hitType === 'CUT' || input.hitType === 'THRUST';
-  if (isEdged && armor < 0.65 && dmg >= 14) {
-    const vitalMult = REGION_VITAL_BLEED_FACTOR[region];
-    const thrustMult = input.hitType === 'THRUST' ? (input.isSpearhead ? 1.48 : 1.25) : 1.0;
-    // Scale bleed rate in mL/s proportionally with fighter blood volume (5,250 mL baseline)
-    const rawFractionRate =
-      ((dmg - 10) / 100) * 0.095 * vitalMult * thrustMult * (1 - armor * 0.75);
-    const clampedFracRate = clamp(rawFractionRate, 0.008, 0.095);
-    bleedAddedMlPerSec = clampedFracRate * phys.maxBloodVolumeMl;
+  if (isEdged && armor < 0.7 && dmg >= 8) {
+    const volScale = phys.maxBloodVolumeMl / 5250;
+    const armorBleedMask = clamp(1 - armor * 0.7, 0.25, 1.0);
+    const thrustMult = input.hitType === 'THRUST' ? (input.isSpearhead ? 1.28 : 1.15) : 1.0;
+    const severityT = clamp((dmg - 8) / 36, 0, 1);
+    const isVitalTrunk = region === 'chest' || region === 'head' || region === 'abdomen';
 
-    const prevBleed = phys.bleedRateMlPerSec;
-    const maxRegionBleed = phys.maxBloodVolumeMl * 0.16;
-    const maxTotalBleed = phys.maxBloodVolumeMl * 0.25;
-    rState.bleedRateMlPerSec = clamp(
-      rState.bleedRateMlPerSec + bleedAddedMlPerSec,
-      0,
-      maxRegionBleed,
-    );
-    phys.bleedRateMlPerSec = clamp(
-      phys.bleedRateMlPerSec + bleedAddedMlPerSec,
-      0,
+    let arterialAdd = 0;
+    let venousAdd = 0;
+    if (isVitalTrunk && (dmg >= 20 || (input.hitType === 'THRUST' && dmg >= 15))) {
+      // Catastrophic thoracic / neck / abdominal arterial breach: 45–85 mL/s
+      const baseArterial = (45 + 40 * severityT) * clamp(thrustMult, 1, 1.15);
+      arterialAdd = clamp(baseArterial, 45, 85) * armorBleedMask * volScale;
+      venousAdd = (5 + 5 * severityT) * armorBleedMask * volScale;
+    } else if (!isVitalTrunk && (dmg >= 22 || (input.hitType === 'THRUST' && dmg >= 16))) {
+      // Major limb / clavicular arterial laceration: 15–35 mL/s
+      const baseArterial = 15 + 20 * severityT;
+      arterialAdd = clamp(baseArterial, 15, 35) * armorBleedMask * volScale;
+      venousAdd = (4 + 6 * severityT) * armorBleedMask * volScale;
+    } else {
+      // Non-arterial flesh laceration: 3–12 mL/s
+      venousAdd = clamp(3 + 9 * severityT, 3, 12) * armorBleedMask * volScale;
+    }
+
+    const prevBaseBleed = phys.arterialBleedRateMlPerSec + phys.venousBleedRateMlPerSec;
+    const maxTotalBleed = MAX_CARDIAC_BLEED_ML_PER_SEC * volScale;
+    const headroom = Math.max(0, maxTotalBleed - prevBaseBleed);
+    const appliedArterial = Math.min(arterialAdd, headroom);
+    const appliedVenous = Math.min(venousAdd, Math.max(0, headroom - appliedArterial));
+    bleedAddedMlPerSec = appliedArterial + appliedVenous;
+
+    const pressureScale = Math.pow(Math.max(0.1, phys.bloodFraction), 1.5);
+    rState.arterialBleedRateMlPerSec += appliedArterial;
+    rState.venousBleedRateMlPerSec += appliedVenous;
+    rState.bleedRateMlPerSec =
+      (rState.arterialBleedRateMlPerSec + rState.venousBleedRateMlPerSec) * pressureScale;
+    phys.arterialBleedRateMlPerSec = Math.min(
       maxTotalBleed,
+      phys.arterialBleedRateMlPerSec + appliedArterial,
     );
+    phys.venousBleedRateMlPerSec = Math.min(
+      Math.max(0, maxTotalBleed - phys.arterialBleedRateMlPerSec),
+      phys.venousBleedRateMlPerSec + appliedVenous,
+    );
+    phys.bleedRateMlPerSec =
+      (phys.arterialBleedRateMlPerSec + phys.venousBleedRateMlPerSec) * pressureScale;
     phys.lacerationCount += 1;
 
-    if (!phys.bleedStarted && prevBleed <= 5 && phys.bleedRateMlPerSec > 15) {
+    const newBaseBleed = phys.arterialBleedRateMlPerSec + phys.venousBleedRateMlPerSec;
+    if (!phys.bleedStarted && prevBaseBleed <= 5 && newBaseBleed > 10 * volScale) {
       phys.bleedStarted = true;
       bleedStartedNow = true;
     }
     if (
       !phys.criticalBleedEmitted &&
-      (phys.bleedRateMlPerSec >= phys.maxBloodVolumeMl * 0.035 ||
+      (phys.arterialBleedRateMlPerSec >= 35 * volScale ||
         phys.bloodFraction < HEMODYNAMIC_SEVERE_FRACTION)
     ) {
       phys.criticalBleedEmitted = true;
@@ -1138,6 +1481,9 @@ export function applyTraumaToPhysiology(
     cnsKnockoutNow,
     structuralCollapseNow,
     hemorrhagicCollapseNow,
+    visceralKnockdownNow,
+    stumpShockTransferred: false,
+    stumpStaggerScale: 1.0,
   };
 }
 
@@ -1154,9 +1500,52 @@ export function stepPhysiology(
 
   phys.tremorPhase += dt;
 
-  // 1. Progressive Hemodynamic Blood Loss (mL)
-  if (phys.bleedRateMlPerSec > 1e-3 && phys.bloodVolumeMl > 0) {
-    const drainedMl = Math.min(phys.bloodVolumeMl, phys.bleedRateMlPerSec * dt);
+  // 1. Venous clotting + Poiseuille arterial pressure decay
+  const volScale = phys.maxBloodVolumeMl / 5250;
+  const maxTotalBleed = MAX_CARDIAC_BLEED_ML_PER_SEC * volScale;
+  const clotDecay = Math.exp(-0.018 * dt);
+  const pressureScale = Math.pow(Math.max(0.1, phys.bloodFraction), 1.5);
+
+  let sumArt = 0;
+  let sumVen = 0;
+  for (const r of ANATOMICAL_REGIONS) {
+    const reg = phys.regions[r];
+    if (reg.prosthetic) {
+      reg.arterialBleedRateMlPerSec = 0;
+      reg.venousBleedRateMlPerSec = 0;
+      reg.bleedRateMlPerSec = 0;
+      continue;
+    }
+    if (reg.venousBleedRateMlPerSec > 0) {
+      reg.venousBleedRateMlPerSec *= clotDecay;
+      if (reg.venousBleedRateMlPerSec < 0.05) reg.venousBleedRateMlPerSec = 0;
+    }
+    reg.bleedRateMlPerSec =
+      (reg.arterialBleedRateMlPerSec + reg.venousBleedRateMlPerSec) * pressureScale;
+    sumArt += reg.arterialBleedRateMlPerSec;
+    sumVen += reg.venousBleedRateMlPerSec;
+  }
+
+  if (sumArt + sumVen > 1e-4) {
+    phys.arterialBleedRateMlPerSec = Math.min(maxTotalBleed, sumArt);
+    phys.venousBleedRateMlPerSec = Math.min(
+      Math.max(0, maxTotalBleed - phys.arterialBleedRateMlPerSec),
+      sumVen,
+    );
+  } else if (phys.arterialBleedRateMlPerSec + phys.venousBleedRateMlPerSec > 1e-4) {
+    phys.venousBleedRateMlPerSec *= clotDecay;
+    if (phys.venousBleedRateMlPerSec < 0.05) phys.venousBleedRateMlPerSec = 0;
+  }
+
+  const baseBleedMlPerSec = Math.min(
+    maxTotalBleed,
+    phys.arterialBleedRateMlPerSec + phys.venousBleedRateMlPerSec,
+  );
+  const effectiveBleedMlPerSec = baseBleedMlPerSec * pressureScale;
+  phys.bleedRateMlPerSec = effectiveBleedMlPerSec;
+
+  if (effectiveBleedMlPerSec > 1e-3 && phys.bloodVolumeMl > 0) {
+    const drainedMl = Math.min(phys.bloodVolumeMl, effectiveBleedMlPerSec * dt);
     phys.bloodVolumeMl = clamp(phys.bloodVolumeMl - drainedMl, 0, phys.maxBloodVolumeMl);
     phys.totalBloodLostMl = clamp(
       phys.totalBloodLostMl + drainedMl,
@@ -1168,6 +1557,17 @@ export function stepPhysiology(
         ? clamp(phys.bloodVolumeMl / phys.maxBloodVolumeMl, 0, 1)
         : 0;
 
+    // Update effective bleed rates immediately after volume step
+    const nextPressureScale = Math.pow(Math.max(0.1, phys.bloodFraction), 1.5);
+    phys.bleedRateMlPerSec = baseBleedMlPerSec * nextPressureScale;
+    for (const r of ANATOMICAL_REGIONS) {
+      const reg = phys.regions[r];
+      if (!reg.prosthetic) {
+        reg.bleedRateMlPerSec =
+          (reg.arterialBleedRateMlPerSec + reg.venousBleedRateMlPerSec) * nextPressureScale;
+      }
+    }
+
     if (!phys.criticalBleedEmitted && phys.bloodFraction < HEMODYNAMIC_SEVERE_FRACTION) {
       phys.criticalBleedEmitted = true;
       criticalBleedTriggered = true;
@@ -1178,7 +1578,7 @@ export function stepPhysiology(
     }
   }
 
-  // 2. Acute CNS Shock & Concussion decay (1.5–4.0s recovery if below knockout threshold)
+  // 2. Acute CNS Shock, Concussion & Visceral Shock decay
   if (!phys.cnsKnockout && phys.cnsShock > 0) {
     const decayRate = phys.cnsShock > 0.5 ? 0.23 : 0.34;
     phys.cnsShock = Math.max(0, phys.cnsShock - decayRate * dt);
@@ -1186,10 +1586,17 @@ export function stepPhysiology(
   if (phys.concussionTimer > 0) {
     phys.concussionTimer = Math.max(0, phys.concussionTimer - dt);
   }
+  if (phys.visceralKnockdownTimer > 0) {
+    phys.visceralKnockdownTimer = Math.max(0, phys.visceralKnockdownTimer - dt);
+  }
+  if (phys.visceralShock > 0) {
+    const vDecay = phys.visceralKnockdownTimer > 0 ? 0.08 : 0.22;
+    phys.visceralShock = Math.max(0, phys.visceralShock - vDecay * dt);
+  }
 
-  // 3. Adrenaline stress evolution (elevated automatically when bloodFraction < 0.75)
+  // 3. Slow Catecholamine stress evolution (-0.015/s decay, elevated under ATLS Class II+ shock)
   const hypovolemicStress = phys.bloodFraction < HEMODYNAMIC_STRESS_FRACTION ? 0.06 : 0;
-  const bleedingStress = phys.bleedRateMlPerSec > 45 ? 0.035 : 0;
+  const bleedingStress = phys.bleedRateMlPerSec > 25 * volScale ? 0.035 : 0;
   if (context.inDanger || context.isAttacking || bleedingStress > 0 || hypovolemicStress > 0) {
     const riseRate =
       (context.inDanger ? 0.055 : 0) +
@@ -1198,7 +1605,7 @@ export function stepPhysiology(
       hypovolemicStress;
     phys.stress = clamp(phys.stress + riseRate * dt, 0, 1);
   } else {
-    phys.stress = clamp(phys.stress - 0.085 * dt, 0, 1);
+    phys.stress = clamp(phys.stress - 0.015 * dt, 0, 1);
   }
 
   syncDerivedPhysiologyFlags(phys);
@@ -1206,10 +1613,16 @@ export function stepPhysiology(
   return { criticalBleedTriggered, collapsedNow };
 }
 
-export function summarizeWounds(phys: PhysiologyState): WoundSummary {
+export function summarizeWounds(
+  phys: PhysiologyState,
+  eraMedicalTech: EraMedicalTech = 'premodern',
+): WoundSummary {
   const fractures: AnatomicalRegion[] = [];
   const disabledLimbs: AnatomicalRegion[] = [];
   let healingDays = 0;
+  let sepsisSurvival = 1.0;
+
+  const isModern = eraMedicalTech === 'modern';
 
   for (const r of ANATOMICAL_REGIONS) {
     const st = phys.regions[r];
@@ -1217,13 +1630,41 @@ export function summarizeWounds(phys: PhysiologyState): WoundSummary {
     if (st.fractured) {
       fractures.push(r);
       disabledLimbs.push(r);
-      healingDays += r === 'torso' || r === 'head' ? 28 : 21;
-    } else if (st.integrity < 0.42) {
+      if (r === 'legL' || r === 'legR') {
+        healingDays += 63;
+      } else if (r === 'armL' || r === 'armR' || r === 'head' || r === 'abdomen') {
+        healingDays += 56;
+      } else {
+        // clavicleL, clavicleR, chest ribs
+        healingDays += 38;
+      }
+      if (st.hasOpenWound) {
+        sepsisSurvival *= 1 - (isModern ? 0.05 : 0.48);
+      }
+    } else if (st.integrity < 0.42 || st.softTissueIntegrity < 0.5) {
       disabledLimbs.push(r);
+      healingDays += 18;
+    } else if (st.integrity < 0.78 || st.hasOpenWound) {
       healingDays += 8;
-    } else if (st.integrity < 0.78) {
-      healingDays += 3;
     }
+
+    if (st.hasOpenWound && !st.fractured) {
+      let regionSepsis = 0;
+      if (r === 'abdomen') {
+        regionSepsis = isModern ? 0.06 : 0.58;
+      } else if (r === 'chest') {
+        regionSepsis = isModern ? 0.05 : 0.45;
+      } else if (st.softTissueIntegrity < 0.6) {
+        regionSepsis = isModern ? 0.025 : 0.22;
+      } else {
+        regionSepsis = isModern ? 0.012 : 0.12;
+      }
+      sepsisSurvival *= 1 - regionSepsis;
+    }
+  }
+
+  if (phys.lacerationCount > 0 && healingDays < 6) {
+    healingDays += phys.lacerationCount * 7;
   }
 
   const bloodLostFraction = clamp(1 - phys.bloodFraction, 0, 1);
@@ -1231,16 +1672,45 @@ export function summarizeWounds(phys: PhysiologyState): WoundSummary {
   if (bloodLostFraction > 0.15) {
     healingDays += Math.round(bloodLostFraction * 24);
   }
-  if (phys.peakHeadG >= 45 || phys.cnsKnockout) {
-    healingDays += phys.cnsKnockout ? 14 : 5;
+  if (phys.cnsKnockout || phys.cnsShock >= CNS_KNOCKOUT_THRESHOLD) {
+    healingDays += 21;
+  } else if (phys.peakHeadG >= 45 || phys.concussionTimer > 0.05) {
+    healingDays += phys.peakHeadG >= 75 ? 14 : 7;
   }
-  healingDays += phys.lacerationCount * 2;
+
+  const sepsisRisk = clamp(1 - sepsisSurvival, 0, 1);
+  const volScale = phys.maxBloodVolumeMl / 5250;
+  const normArterialMlS = phys.arterialBleedRateMlPerSec / Math.max(0.4, volScale);
+  let exsanguinationRisk = 0;
+  if (phys.bloodFraction < HEMORRHAGIC_DEATH_FRACTION) {
+    exsanguinationRisk = 1.0;
+  } else {
+    if (normArterialMlS > 20) {
+      exsanguinationRisk = Math.max(
+        exsanguinationRisk,
+        clamp(0.42 + (normArterialMlS - 20) * 0.011, 0.42, 0.99),
+      );
+    }
+    if (phys.bloodFraction < HEMORRHAGIC_COLLAPSE_FRACTION) {
+      exsanguinationRisk = Math.max(
+        exsanguinationRisk,
+        clamp(0.55 + (HEMORRHAGIC_COLLAPSE_FRACTION - phys.bloodFraction) * 3.5, 0.55, 0.99),
+      );
+    }
+  }
+  const projectedMortalityRisk = clamp(
+    1 - (1 - exsanguinationRisk) * (1 - sepsisRisk * 0.85),
+    0,
+    1,
+  );
 
   const incapacitationReason = resolveIncapacitationReason(phys);
   const fatal =
     phys.hemorrhagicCollapse ||
-    phys.bloodFraction < HEMORRHAGIC_COLLAPSE_FRACTION ||
-    (phys.structuralCollapse && (phys.regions.head.fractured || phys.regions.torso.fractured));
+    phys.bloodFraction < HEMORRHAGIC_DEATH_FRACTION ||
+    (phys.structuralCollapse &&
+      (phys.regions.head.fractured || phys.regions.chest.fractured)) ||
+    projectedMortalityRisk >= 0.85;
 
   return {
     fractures,
@@ -1250,12 +1720,20 @@ export function summarizeWounds(phys: PhysiologyState): WoundSummary {
     peakHeadG: Number(phys.peakHeadG.toFixed(1)),
     disabledLimbs,
     estimatedHealingDays: healingDays,
+    sepsisRisk: Number(sepsisRisk.toFixed(3)),
+    projectedMortalityRisk: Number(projectedMortalityRisk.toFixed(3)),
     fatal,
     incapacitationReason,
   };
 }
 
 export function toPhysiologyObservation(phys: PhysiologyState): PhysiologyObservation {
+  const regionIntegrity = {} as Record<AnatomicalRegion, number>;
+  const regionFractured = {} as Record<AnatomicalRegion, boolean>;
+  for (const r of ANATOMICAL_REGIONS) {
+    regionIntegrity[r] = phys.regions[r].integrity;
+    regionFractured[r] = phys.regions[r].fractured;
+  }
   return {
     armRIntegrity: phys.regions.armR.integrity,
     armLIntegrity: phys.regions.armL.integrity,
@@ -1266,24 +1744,26 @@ export function toPhysiologyObservation(phys: PhysiologyState): PhysiologyObserv
     consciousness: phys.consciousness,
     stress: phys.stress,
     concussed: clamp(Math.max(phys.cnsShock, phys.concussionTimer / 2.2), 0, 1),
+    regionIntegrity,
+    regionFractured,
+    visceralShock: phys.visceralShock,
   };
 }
 
 export function toPhysiologySnapshot(phys: PhysiologyState): PhysiologySnapshot {
   const adrenaline = computeAdrenalineModifiers(phys);
+  const regionsCopy = {} as Record<AnatomicalRegion, LimbPhysiologyState>;
+  for (const r of ANATOMICAL_REGIONS) {
+    regionsCopy[r] = { ...phys.regions[r] };
+  }
   return {
-    regions: {
-      head: { ...phys.regions.head },
-      torso: { ...phys.regions.torso },
-      armL: { ...phys.regions.armL },
-      armR: { ...phys.regions.armR },
-      legL: { ...phys.regions.legL },
-      legR: { ...phys.regions.legR },
-    },
+    regions: regionsCopy,
     bloodVolumeMl: Math.round(phys.bloodVolumeMl),
     maxBloodVolumeMl: Math.round(phys.maxBloodVolumeMl),
     bloodFraction: phys.bloodFraction,
     bleedRateMlPerSec: Number(phys.bleedRateMlPerSec.toFixed(1)),
+    arterialBleedRateMlPerSec: Number(phys.arterialBleedRateMlPerSec.toFixed(1)),
+    venousBleedRateMlPerSec: Number(phys.venousBleedRateMlPerSec.toFixed(1)),
     totalBloodLostMl: Math.round(phys.totalBloodLostMl),
     cnsShock: phys.cnsShock,
     peakHeadG: Number(phys.peakHeadG.toFixed(1)),
@@ -1291,7 +1771,10 @@ export function toPhysiologySnapshot(phys: PhysiologyState): PhysiologySnapshot 
     lastHeadRotAccelRadS2: Math.round(phys.lastHeadRotAccelRadS2),
     consciousness: phys.consciousness,
     stress: phys.stress,
+    composure: phys.composure,
     concussionTimer: phys.concussionTimer,
+    visceralShock: phys.visceralShock,
+    visceralKnockdownTimer: phys.visceralKnockdownTimer,
     hemorrhagicCollapse: phys.hemorrhagicCollapse,
     cnsKnockout: phys.cnsKnockout,
     structuralCollapse: phys.structuralCollapse,

@@ -2,6 +2,8 @@
 // Zero React/DOM/Three.js imports.
 
 import {
+  ANAEROBIC_CAPACITY_J_PER_KG,
+  ATP_PCR_J_PER_KG,
   computeBasalWatts,
   computeMaxAerobicWatts,
   DEFAULT_VO2_MAX,
@@ -34,6 +36,8 @@ export interface MorphologyProfile {
   reactionDelayMs: number; // 160 – 320 human (default 210); 40 – 320 when superhumanOverride === true
   /** Aerobic ceiling in mL/kg/min (25–75; default 48 standard human, 58–61 nimble fencer, 34–36 ogre) */
   vo2Max: number;
+  /** Threat composure trait in [0, 1] (default 0.55; rookie ~0.20 starts stressed, veteran ~0.85 stays focused) */
+  composure?: number;
   /** Explicit flag allowing superhuman / non-human / magical bounds (e.g. < 150 ms reflexes or giant strength) */
   superhumanOverride?: boolean;
   /** Optional anatomical pathologies or passive-spring prosthetics */
@@ -345,6 +349,7 @@ export function clampMorphology(profile: MorphologyProfile): MorphologyProfile {
       ),
     ),
     superhumanOverride,
+    ...(profile.composure !== undefined ? { composure: clampVal(profile.composure, 0, 1) } : {}),
     ...(profile.conditions && profile.conditions.length > 0
       ? { conditions: cloneAnatomicalConditions(profile.conditions) }
       : {}),
@@ -422,8 +427,8 @@ export function computeMorphologyMetrics(
     vo2Max: m.vo2Max,
     basalWatts,
     maxAerobicWatts,
-    atpPcrMaxJ: totalMassKg * 480,
-    anaerobicCapacityJ: totalMassKg * 1400,
+    atpPcrMaxJ: totalMassKg * ATP_PCR_J_PER_KG,
+    anaerobicCapacityJ: totalMassKg * ANAEROBIC_CAPACITY_J_PER_KG,
     maxBloodVolumeMl: totalMassKg * 70,
   };
 }

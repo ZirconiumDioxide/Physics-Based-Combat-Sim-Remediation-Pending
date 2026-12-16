@@ -1,16 +1,87 @@
-// Factored Observation Encoder for RL 2.0 (Heess et al. 2017 Fig. 2 & Won et al. 2021)
-// Splits Observation into:
-//   1. proprioVec (46 dims): Immediate own body, joints, weapon grip, smoothed action, & morphology/integrity slots
-//   2. contextVec (48 dims): Delayed opponent state + relative scale cues, ZERO-DELAY blade-bind forces (Fühlen), terrain, arena/prop, bout state & active reward weights
+// Unconfounded Factored Observation Encoder v2 for RL 2.0
+// Splits Observation cleanly without physiological conflation or telepathic intent leaks:
+//   1. proprioVec (97 dims): Immediate own body, 18-part joints, weapon grip + blade axis/edge normal,
+//      21D previous motor action, morphology, all 9 region integrities/fractures, & unconfounded phys/bio slots
+//   2. contextVec (87 dims): Visual-cone & LOS-filtered delayed opponent pos/vel/hilt/tip/armor/yield/scale cues,
+//      coarse rear audio, ~70 ms tactile Fuhlen, 8 obstacle rays, nearestTrippable, escape bearing,
+//      3x3 terrain, observable social cues, own conflict weights & meta-RL conditioning.
 // 100% headless TypeScript (zero React/DOM/Three imports).
 
+import { ANATOMICAL_REGIONS } from '../../sim/physiology';
 import type { Observation, Vec3 } from '../../sim/types';
 import { MOTOR_ACTION_DIM } from '../actionAdapter';
 import { ENTITY_TOKEN_DIM, MAX_CO_PLAYERS } from './entityAttention';
 
-export const PROPRIO_DIM = 51;
-export const CONTEXT_DIM = 54;
+export const PROPRIO_DIM = 97;
+export const CONTEXT_DIM = 87;
 export { ENTITY_TOKEN_DIM, MAX_CO_PLAYERS };
+
+export const PROPRIO_IDX = {
+  pelvisHeight: 0,
+  torsoUpY: 1,
+  pelvisVelStart: 2,
+  consciousness: 5,
+  atpPcrFraction: 6,
+  staggerRemaining: 7,
+  groundedFeet: 8,
+  hasPrimaryWeapon: 9,
+  hasOffhandItem: 10,
+  weaponPosStart: 11,
+  weaponVelStart: 14,
+  weaponAxisStart: 17,
+  weaponEdgeNormalStart: 20,
+  jointAnglesStart: 23,
+  prevActionStart: 45,
+  morphologyStart: 66,
+  heightDelta: 66,
+  armLengthDelta: 67,
+  massRatioDelta: 68,
+  vo2MaxDelta: 69,
+  armRIntegrity: 70,
+  armLIntegrity: 71,
+  regionIntegrityStart: 72,
+  regionFracturedStart: 81,
+  bloodFraction: 90,
+  bleedRateNorm: 91,
+  acidosisFraction: 92,
+  instantMetNorm: 93,
+  cnsShock: 94,
+  visceralShock: 95,
+  stress: 96,
+} as const;
+
+export const CONTEXT_IDX = {
+  oppPelvisStart: 0,
+  oppPelvisVelStart: 6,
+  oppWeaponHiltStart: 9,
+  oppWeaponTipStart: 15,
+  opponentVisible: 21,
+  opponentVisibility: 22,
+  opponentAlive: 23,
+  opponentYielded: 24,
+  opponentHasWeapon: 25,
+  opponentHeadY: 26,
+  armorStart: 27,
+  headPlate: 27,
+  chestPlate: 28,
+  abdomenPlate: 29,
+  limbPlate: 30,
+  hasShield: 31,
+  audioStart: 32,
+  tactileStart: 36,
+  obstacleRaysStart: 40,
+  nearestTrippableStart: 48,
+  escapeBearingStart: 51,
+  terrainStart: 54,
+  arenaMarginsStart: 63,
+  boutTimeNorm: 69,
+  afterblowActive: 70,
+  conflictWeightsStart: 71,
+  oppScaleStart: 76,
+  socialCuesStart: 79,
+  selfYielded: 83,
+  metaRlStart: 84,
+} as const;
 
 export interface RewardChannelWeights {
   prize: number;
@@ -35,13 +106,13 @@ export interface FactoredObsContextExtras {
   afterblowActive?: number;
   /** Active multi-objective reward weights [wPrize, wInjury, wDeath, wEnergy] */
   rewardWeights?: RewardChannelWeights;
-  /** Optional morphology/limb-integrity overrides for Milestones 4.1-4.4 (6 slots) */
+  /** Optional morphology/limb-integrity overrides (6 slots) */
   morphologyIntegrity?: [number, number, number, number, number, number];
-  /** Meta-RL conditioning (Milestone 4.5): previous step scalar reward (0 during standard single-trial bouts) */
+  /** Meta-RL conditioning: previous step scalar reward (0 during standard single-trial bouts) */
   prevStepReward?: number;
-  /** Meta-RL conditioning (Milestone 4.5): normalized current trial/loop index in [0, 1] */
+  /** Meta-RL conditioning: normalized current trial/loop index in [0, 1] */
   loopIndexNorm?: number;
-  /** Meta-RL conditioning (Milestone 4.5): normalized remaining trials/loops in [0, 1] */
+  /** Meta-RL conditioning: normalized remaining trials/loops in [0, 1] */
   loopsRemainingNorm?: number;
 }
 
@@ -69,8 +140,9 @@ export class FactoredObsEncoder {
   private contextBuf = new Float32Array(CONTEXT_DIM);
 
   /**
-   * Encodes an Observation into factored `proprio` (46 dims) and `context` (45 dims) Float32Arrays.
+   * Encodes an Observation into unconfounded `proprio` (97 dims) and `context` (87 dims) Float32Arrays.
    * Reuses internal buffers unless `outProprio` / `outContext` are supplied (zero GC churn).
+   * Writes safely inside any shorter destination array for legacy checkpoint forward compatibility.
    */
   public encode(
     obs: Observation,
@@ -88,28 +160,34 @@ export class FactoredObsEncoder {
     const cosY = Math.cos(p.facingYaw);
 
     // =========================================================================
-    // 1. PROPRIOCEPTIVE STREAM (46 dims — zero visual delay!)
+    // 1. PROPRIOCEPTIVE STREAM (97 dims — immediate body, zero conflation)
     // =========================================================================
     let pi = 0;
+    const writeP = (val: number) => {
+      if (pi < pDst.length) {
+        pDst[pi] = val;
+      }
+      pi += 1;
+    };
 
     // 0..1: Pelvis height relative to arena floor & torso uprightness
-    pDst[pi++] = clampVal((p.pelvisPos.y - obs.arenaBounds.floorY - 0.96) * 2.0, 2.0);
-    pDst[pi++] = clampVal(p.torsoUpY, 1.5);
+    writeP(clampVal((p.pelvisPos.y - obs.arenaBounds.floorY - 0.96) * 2.0, 2.0));
+    writeP(clampVal(p.torsoUpY, 1.5));
 
     // 2..4: Pelvis linear velocity in heading frame
     const [vx, vy, vz] = toHeadingLocal(p.pelvisVel, sinY, cosY);
-    pDst[pi++] = clampVal(vx / 3.5, 2.5);
-    pDst[pi++] = clampVal(vy / 3.5, 2.5);
-    pDst[pi++] = clampVal(vz / 3.5, 2.5);
+    writeP(clampVal(vx / 3.5, 2.5));
+    writeP(clampVal(vy / 3.5, 2.5));
+    writeP(clampVal(vz / 3.5, 2.5));
 
     // 5..10: Consciousness, ATP-PCr burst reserve, stagger, grounded feet, weapon & offhand presence
     const bioObs = p.bioenergetics;
-    pDst[pi++] = clampVal((p.consciousness ?? 1.0) * 2 - 1, 1.0);
-    pDst[pi++] = clampVal((bioObs?.atpPcrFraction ?? 1.0) * 2 - 1, 1.0);
-    pDst[pi++] = clampVal(p.staggerRemaining * 2.0, 2.0);
-    pDst[pi++] = clampVal(p.groundedFeet * 0.5, 1.0);
-    pDst[pi++] = p.hasPrimaryWeapon ? 1 : -1;
-    pDst[pi++] = p.hasOffhandItem ? 1 : -1;
+    writeP(clampVal((p.consciousness ?? 1.0) * 2 - 1, 1.0));
+    writeP(clampVal((bioObs?.atpPcrFraction ?? 1.0) * 2 - 1, 1.0));
+    writeP(clampVal(p.staggerRemaining * 2.0, 2.0));
+    writeP(clampVal(p.groundedFeet * 0.5, 1.0));
+    writeP(p.hasPrimaryWeapon ? 1 : -1);
+    writeP(p.hasOffhandItem ? 1 : -1);
 
     // 11..16: Own weapon relative position & velocity in heading frame
     if (p.weaponPos) {
@@ -122,123 +200,186 @@ export class FactoredObsEncoder {
         sinY,
         cosY,
       );
-      pDst[pi++] = clampVal(wx / 1.2, 2.0);
-      pDst[pi++] = clampVal(wy / 1.2, 2.0);
-      pDst[pi++] = clampVal(wz / 1.2, 2.0);
+      writeP(clampVal(wx / 1.2, 2.0));
+      writeP(clampVal(wy / 1.2, 2.0));
+      writeP(clampVal(wz / 1.2, 2.0));
     } else {
-      pDst[pi++] = 0;
-      pDst[pi++] = 0;
-      pDst[pi++] = 0;
+      writeP(0);
+      writeP(0);
+      writeP(0);
     }
 
     if (p.weaponVel) {
       const [wvx, wvy, wvz] = toHeadingLocal(p.weaponVel, sinY, cosY);
-      pDst[pi++] = clampVal(wvx / 8.0, 2.5);
-      pDst[pi++] = clampVal(wvy / 8.0, 2.5);
-      pDst[pi++] = clampVal(wvz / 8.0, 2.5);
+      writeP(clampVal(wvx / 8.0, 2.5));
+      writeP(clampVal(wvy / 8.0, 2.5));
+      writeP(clampVal(wvz / 8.0, 2.5));
     } else {
-      pDst[pi++] = 0;
-      pDst[pi++] = 0;
-      pDst[pi++] = 0;
+      writeP(0);
+      writeP(0);
+      writeP(0);
     }
 
-    // 17..25: Own joint angles (dominant & off-hand arm chains)
+    // 17..22: Own weapon blade axis (3D) & sharp edge normal (3D) in heading frame
+    if (p.weaponAxisWorld) {
+      const [ax, ay, az] = toHeadingLocal(p.weaponAxisWorld, sinY, cosY);
+      writeP(clampVal(ax, 1.0));
+      writeP(clampVal(ay, 1.0));
+      writeP(clampVal(az, 1.0));
+    } else {
+      writeP(0);
+      writeP(0);
+      writeP(0);
+    }
+    if (p.weaponEdgeNormalWorld) {
+      const [ex, ey, ez] = toHeadingLocal(p.weaponEdgeNormalWorld, sinY, cosY);
+      writeP(clampVal(ex, 1.0));
+      writeP(clampVal(ey, 1.0));
+      writeP(clampVal(ez, 1.0));
+    } else {
+      writeP(0);
+      writeP(0);
+      writeP(0);
+    }
+
+    // 23..44: Own 18-part joint angles (22 dims: lumbar/thoracic spine, L/R clavicles, shoulders, elbows, wrists)
+    const jSp = p.jointAngles.spine;
+    const jTh = p.jointAngles.thoracicSpine;
+    const clR = p.jointAngles.clavicleR;
+    const clL = p.jointAngles.clavicleL;
     const shR = p.jointAngles.shoulderR;
     const elR = p.jointAngles.elbowR;
     const wrR = p.jointAngles.wristR;
     const shL = p.jointAngles.shoulderL;
     const elL = p.jointAngles.elbowL;
-    pDst[pi++] = clampVal((shR?.x ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((shR?.y ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((shR?.z ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((elR?.x ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((wrR?.x ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((wrR?.z ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((shL?.x ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((shL?.y ?? 0) / Math.PI, 1.5);
-    pDst[pi++] = clampVal((elL?.x ?? 0) / Math.PI, 1.5);
+    const wrL = p.jointAngles.wristL;
 
-    // 26..39: Previous smoothed motor action (14 dims; keeps PROPRIO_DIM=51 aligned)
+    writeP(clampVal((jSp?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((jSp?.y ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((jSp?.z ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((jTh?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((jTh?.y ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((jTh?.z ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((clR?.y ?? 0) / 0.5, 1.5));
+    writeP(clampVal((clR?.z ?? 0) / 0.5, 1.5));
+    writeP(clampVal((clL?.y ?? 0) / 0.5, 1.5));
+    writeP(clampVal((clL?.z ?? 0) / 0.5, 1.5));
+    writeP(clampVal((shR?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((shR?.y ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((shR?.z ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((elR?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((wrR?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((wrR?.z ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((shL?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((shL?.y ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((shL?.z ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((elL?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((wrL?.x ?? 0) / Math.PI, 1.5));
+    writeP(clampVal((wrL?.z ?? 0) / Math.PI, 1.5));
+
+    // 45..65: Previous smoothed 21D motor action
     for (let a = 0; a < MOTOR_ACTION_DIM; a++) {
-      pDst[pi++] = smoothedAction ? clampVal(smoothedAction[a], 1.0) : 0;
+      writeP(smoothedAction ? clampVal(smoothedAction[a], 1.0) : 0);
     }
 
-    // 40..45: Morphology & arm-integrity slots (6 dims, Milestones 4.1-4.2)
-    // [heightDelta, armLengthDelta, massRatioDelta, vo2MaxDelta, rightArmIntegrity, leftArmIntegrity]
+    // 66..71: Morphology & arm-integrity slots (6 dims)
     const physObs = p.physiology;
     const armRInt = clampVal(physObs?.armRIntegrity ?? 1.0, 1.5);
     const armLInt = clampVal(physObs?.armLIntegrity ?? 1.0, 1.5);
     const morphOverride = extras?.morphologyIntegrity;
     if (morphOverride) {
       for (let m = 0; m < 6; m++) {
-        pDst[pi++] = clampVal(morphOverride[m], 2.5);
+        writeP(clampVal(morphOverride[m], 2.5));
       }
     } else if (p.morphology) {
-      pDst[pi++] = clampVal(p.morphology.heightScale - 1.0, 2.0);
-      pDst[pi++] = clampVal(p.morphology.armLengthScale - 1.0, 2.0);
-      pDst[pi++] = clampVal(p.morphology.massRatio - 1.0, 2.5);
-      pDst[pi++] = clampVal((p.morphology.vo2Max - 48) / 25, 2.0);
-      pDst[pi++] = armRInt;
-      pDst[pi++] = armLInt;
+      writeP(clampVal(p.morphology.heightScale - 1.0, 2.0));
+      writeP(clampVal(p.morphology.armLengthScale - 1.0, 2.0));
+      writeP(clampVal(p.morphology.massRatio - 1.0, 2.5));
+      writeP(clampVal((p.morphology.vo2Max - 48) / 25, 2.0));
+      writeP(armRInt);
+      writeP(armLInt);
     } else {
-      pDst[pi++] = 0; // heightScale - 1
-      pDst[pi++] = 0; // armLengthScale - 1
-      pDst[pi++] = 0; // massRatio - 1
-      pDst[pi++] = 0; // vo2Max delta
-      pDst[pi++] = armRInt;
-      pDst[pi++] = armLInt;
+      writeP(0);
+      writeP(0);
+      writeP(0);
+      writeP(0);
+      writeP(armRInt);
+      writeP(armLInt);
     }
 
-    // 46..50: Extended live physiology & bioenergetics cues
-    // [minLegIntegrity, bloodFraction, bleedNorm + acidosis, max(stress, MET/20), cnsShock]
-    // Only written when destination buffer supports >= 51 dims (preserves 46-dim M4.0/M4.1 buffers)
-    if (pDst.length >= 51) {
-      const bleedNorm = (physObs?.bleedRateMlPerSec ?? 0) / 50.0;
-      const acidosis = bioObs?.acidosisFraction ?? 0;
-      const metNorm = bioObs?.instantMetNorm ?? 0.06;
-      pDst[pi++] = clampVal(physObs?.minLegIntegrity ?? 1.0, 1.5);
-      pDst[pi++] = clampVal(physObs?.bloodFraction ?? 1.0, 1.5);
-      pDst[pi++] = clampVal(bleedNorm + acidosis, 3.0);
-      pDst[pi++] = clampVal(Math.max(physObs?.stress ?? 0, metNorm), 1.5);
-      pDst[pi++] = clampVal(Math.max(physObs?.cnsShock ?? 0, physObs?.concussed ?? 0), 1.5);
+    // 72..80: All 9 Dossier III anatomical region integrities
+    for (const region of ANATOMICAL_REGIONS) {
+      writeP(clampVal(physObs?.regionIntegrity?.[region] ?? 1.0, 1.5));
     }
+
+    // 81..89: All 9 Dossier III anatomical region fracture indicators (0 or 1)
+    for (const region of ANATOMICAL_REGIONS) {
+      writeP(physObs?.regionFractured?.[region] ? 1 : 0);
+    }
+
+    // 90..96: Strictly unconfounded physiology & bioenergetics signals (7 dims)
+    writeP(clampVal(physObs?.bloodFraction ?? 1.0, 1.5));
+    writeP(clampVal((physObs?.bleedRateMlPerSec ?? 0) / 85.0, 2.5));
+    writeP(clampVal(bioObs?.acidosisFraction ?? 0, 1.5));
+    writeP(clampVal(bioObs?.instantMetNorm ?? 0.06, 1.5));
+    writeP(clampVal(Math.max(physObs?.cnsShock ?? 0, physObs?.concussed ?? 0), 1.5));
+    writeP(clampVal(physObs?.visceralShock ?? 0, 1.5));
+    writeP(clampVal(physObs?.stress ?? 0, 1.5));
 
     while (pi < pDst.length) {
       pDst[pi++] = 0;
     }
 
     // =========================================================================
-    // 2. CONTEXT / EXTEROCEPTIVE STREAM (48 dims; backward-compatible with 45-dim M4.0 buffers)
+    // 2. CONTEXT / EXTEROCEPTIVE STREAM (87 dims — ZERO telepathic intent!)
     // =========================================================================
     let ci = 0;
+    const writeC = (val: number) => {
+      if (ci < cDst.length) {
+        cDst[ci] = val;
+      }
+      ci += 1;
+    };
 
-    // 0..5: Delayed opponent relative position, range, and bearing
-    const [ox, oy, oz] = toHeadingLocal(
-      {
-        x: e.opponentPelvisPos.x - p.pelvisPos.x,
-        y: e.opponentPelvisPos.y - p.pelvisPos.y,
-        z: e.opponentPelvisPos.z - p.pelvisPos.z,
-      },
-      sinY,
-      cosY,
-    );
-    const oppDist = Math.hypot(ox, oz);
-    const relAngle = Math.atan2(ox, oz);
-    cDst[ci++] = clampVal(ox / 4.0, 2.5);
-    cDst[ci++] = clampVal(oy / 1.5, 2.5);
-    cDst[ci++] = clampVal(oz / 4.0, 2.5);
-    cDst[ci++] = clampVal((oppDist - 1.4) / 2.5, 2.5);
-    cDst[ci++] = Math.sin(relAngle);
-    cDst[ci++] = Math.cos(relAngle);
+    const oppVisible = e.opponentVisible !== false;
 
-    // 6..8: Delayed opponent relative velocity
-    const [ovx, ovy, ovz] = toHeadingLocal(e.opponentPelvisVel, sinY, cosY);
-    cDst[ci++] = clampVal(ovx / 3.5, 2.5);
-    cDst[ci++] = clampVal(ovy / 3.5, 2.5);
-    cDst[ci++] = clampVal(ovz / 3.5, 2.5);
+    // 0..5: Delayed opponent relative position, range, and bearing (zeroed if occluded/blind rear)
+    if (oppVisible) {
+      const [ox, oy, oz] = toHeadingLocal(
+        {
+          x: e.opponentPelvisPos.x - p.pelvisPos.x,
+          y: e.opponentPelvisPos.y - p.pelvisPos.y,
+          z: e.opponentPelvisPos.z - p.pelvisPos.z,
+        },
+        sinY,
+        cosY,
+      );
+      const oppDist = Math.hypot(ox, oz);
+      const relAngle = Math.atan2(ox, oz);
+      writeC(clampVal(ox / 4.0, 2.5));
+      writeC(clampVal(oy / 1.5, 2.5));
+      writeC(clampVal(oz / 4.0, 2.5));
+      writeC(clampVal((oppDist - 1.4) / 2.5, 2.5));
+      writeC(Math.sin(relAngle));
+      writeC(Math.cos(relAngle));
+    } else {
+      for (let k = 0; k < 6; k++) writeC(0);
+    }
 
-    // 9..14: Delayed opponent weapon position & velocity in heading frame
-    if (e.opponentWeaponPos) {
+    // 6..8: Delayed opponent pelvis velocity (zeroed if not visible)
+    if (oppVisible) {
+      const [ovx, ovy, ovz] = toHeadingLocal(e.opponentPelvisVel, sinY, cosY);
+      writeC(clampVal(ovx / 3.5, 2.5));
+      writeC(clampVal(ovy / 3.5, 2.5));
+      writeC(clampVal(ovz / 3.5, 2.5));
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
+    }
+
+    // 9..14: Delayed opponent weapon hilt position & velocity (zeroed if not visible)
+    if (oppVisible && e.opponentWeaponPos) {
       const [owx, owy, owz] = toHeadingLocal(
         {
           x: e.opponentWeaponPos.x - p.pelvisPos.x,
@@ -248,65 +389,147 @@ export class FactoredObsEncoder {
         sinY,
         cosY,
       );
-      cDst[ci++] = clampVal(owx / 2.5, 2.5);
-      cDst[ci++] = clampVal(owy / 1.8, 2.5);
-      cDst[ci++] = clampVal(owz / 2.5, 2.5);
+      writeC(clampVal(owx / 2.5, 2.5));
+      writeC(clampVal(owy / 1.8, 2.5));
+      writeC(clampVal(owz / 2.5, 2.5));
     } else {
-      cDst[ci++] = 0;
-      cDst[ci++] = 0;
-      cDst[ci++] = 0;
+      writeC(0);
+      writeC(0);
+      writeC(0);
     }
 
-    if (e.opponentWeaponVel) {
+    if (oppVisible && e.opponentWeaponVel) {
       const [owvx, owvy, owvz] = toHeadingLocal(e.opponentWeaponVel, sinY, cosY);
-      cDst[ci++] = clampVal(owvx / 10.0, 2.5);
-      cDst[ci++] = clampVal(owvy / 10.0, 2.5);
-      cDst[ci++] = clampVal(owvz / 10.0, 2.5);
+      writeC(clampVal(owvx / 10.0, 2.5));
+      writeC(clampVal(owvy / 10.0, 2.5));
+      writeC(clampVal(owvz / 10.0, 2.5));
     } else {
-      cDst[ci++] = 0;
-      cDst[ci++] = 0;
-      cDst[ci++] = 0;
+      writeC(0);
+      writeC(0);
+      writeC(0);
     }
 
-    // 15..19: Delayed opponent guard/attack posture & head height
-    cDst[ci++] = e.opponentIsAttacking ? 1 : -1;
-    cDst[ci++] = e.opponentAttackPhase === 'windup' ? 1 : 0;
-    cDst[ci++] = e.opponentAttackPhase === 'active' ? 1 : 0;
-    cDst[ci++] = e.opponentAlive ? 1 : -1;
-    cDst[ci++] = clampVal((e.opponentHeadPos.y - obs.arenaBounds.floorY - 1.6) * 2.0, 2.0);
+    // 15..20: Delayed opponent weapon TIP position & velocity (zeroed if not visible)
+    if (oppVisible && e.opponentWeaponTipPos) {
+      const [tx, ty, tz] = toHeadingLocal(
+        {
+          x: e.opponentWeaponTipPos.x - p.pelvisPos.x,
+          y: e.opponentWeaponTipPos.y - p.pelvisPos.y,
+          z: e.opponentWeaponTipPos.z - p.pelvisPos.z,
+        },
+        sinY,
+        cosY,
+      );
+      writeC(clampVal(tx / 2.8, 2.5));
+      writeC(clampVal(ty / 2.0, 2.5));
+      writeC(clampVal(tz / 2.8, 2.5));
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
+    }
 
-    // 20..23: IMMEDIATE (ZERO-DELAY) tactile blade-bind contact forces (Fühlen!)
+    if (oppVisible && e.opponentWeaponTipVel) {
+      const [tvx, tvy, tvz] = toHeadingLocal(e.opponentWeaponTipVel, sinY, cosY);
+      writeC(clampVal(tvx / 14.0, 2.5));
+      writeC(clampVal(tvy / 14.0, 2.5));
+      writeC(clampVal(tvz / 14.0, 2.5));
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
+    }
+
+    // 21..26: Physical visual state (ZERO opponentIsAttacking / attackPhase!)
+    writeC(oppVisible ? 1 : -1);
+    writeC(clampVal(e.opponentVisibility ?? (oppVisible ? 1 : 0), 1.0));
+    writeC(e.opponentAlive ? 1 : -1);
+    writeC(oppVisible && (e.opponentYielded || obs.oppYielded) ? 1 : 0);
+    writeC(oppVisible ? (e.opponentHasWeapon ? 1 : -1) : 0);
+    writeC(
+      oppVisible
+        ? clampVal((e.opponentHeadPos.y - obs.arenaBounds.floorY - 1.6) * 2.0, 2.0)
+        : 0,
+    );
+
+    // 27..31: Visible opponent armor summary (zeroed if not visible)
+    const armorSum = e.opponentArmorSummary;
+    if (oppVisible && armorSum) {
+      writeC(clampVal(armorSum.headPlate, 1.0));
+      writeC(clampVal(armorSum.chestPlate, 1.0));
+      writeC(clampVal(armorSum.abdomenPlate, 1.0));
+      writeC(clampVal(armorSum.limbPlate, 1.0));
+      writeC(armorSum.hasShield ? 1 : 0);
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
+      writeC(0);
+      writeC(0);
+    }
+
+    // 32..35: Coarse rear / occluded auditory presence
+    const audio = e.audioPresence;
+    writeC(clampVal(audio?.bearingSin ?? 0, 1.0));
+    writeC(clampVal(audio?.bearingCos ?? 1, 1.0));
+    writeC(clampVal(audio?.distNorm ?? 1, 1.0));
+    writeC(clampVal(audio?.intensity ?? 0, 1.0));
+
+    // 36..39: ~70 ms tactile blade-bind contact forces (Fuhlen!)
     const [fx, fy, fz] = toHeadingLocal(p.bladeContactForce, sinY, cosY);
-    cDst[ci++] = clampVal(fx / 250, 2.0);
-    cDst[ci++] = clampVal(fy / 250, 2.0);
-    cDst[ci++] = clampVal(fz / 250, 2.0);
-    cDst[ci++] = Math.tanh(p.bladeContactMagnitude / 220);
+    writeC(clampVal(fx / 250, 2.0));
+    writeC(clampVal(fy / 250, 2.0));
+    writeC(clampVal(fz / 250, 2.0));
+    writeC(Math.tanh(p.bladeContactMagnitude / 220));
 
-    // 24..32: Compact 3x3 local terrain heightmap
+    // 40..47: 8 egocentric normalized obstacle clearance rays
+    const rays = obs.obstacleRays8;
+    for (let r = 0; r < 8; r++) {
+      writeC(clampVal(rays?.[r] ?? 1.0, 1.0));
+    }
+
+    // 48..50: Wired nearestTrippable [relX, relZ, dist]
+    const trip = obs.nearestTrippable ?? e.nearestTrippable;
+    if (trip) {
+      writeC(clampVal(trip[0] / 4.0, 2.0));
+      writeC(clampVal(trip[1] / 4.0, 2.0));
+      writeC(clampVal(1 - trip[2] / 8.0, 1.0));
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
+    }
+
+    // 51..53: Escape exit / doorway bearing [dirX, dirZ, distNorm]
+    const esc = obs.escapeExitBearing;
+    writeC(clampVal(esc?.[0] ?? 0, 1.0));
+    writeC(clampVal(esc?.[1] ?? 1, 1.0));
+    writeC(clampVal(esc?.[2] ?? 1, 1.0));
+
+    // 54..62: Compact 3x3 local terrain elevation grid
     const hm = obs.terrainHeightmap;
-    const baseFloor = obs.arenaBounds.floorY;
     const sampleCoords = [1, 4, 7];
     for (const gz of sampleCoords) {
       for (const gx of sampleCoords) {
         const idx = gz * hm.gridSize + gx;
-        const h = hm.heights[idx] ?? baseFloor;
-        cDst[ci++] = clampVal((h - baseFloor) / 1.2, 2.0);
+        const h = hm.heights[idx] ?? 0;
+        writeC(clampVal(h / 1.2, 2.0));
       }
     }
 
-    // 33..38: Arena edge margins, center bearing, nearest dynamic prop XZ
+    // 63..68: Arena edge margins, center bearing, nearest dynamic prop XZ
     const hw = Math.max(1, obs.arenaBounds.halfWidth);
     const hd = Math.max(1, obs.arenaBounds.halfDepth);
-    cDst[ci++] = clampVal(((hw - Math.abs(p.pelvisPos.x)) / hw) * 2 - 1, 1.5);
-    cDst[ci++] = clampVal(((hd - Math.abs(p.pelvisPos.z)) / hd) * 2 - 1, 1.5);
+    writeC(clampVal(((hw - Math.abs(p.pelvisPos.x)) / hw) * 2 - 1, 1.5));
+    writeC(clampVal(((hd - Math.abs(p.pelvisPos.z)) / hd) * 2 - 1, 1.5));
 
     const [cx, , cz] = toHeadingLocal(
       { x: -p.pelvisPos.x, y: 0, z: -p.pelvisPos.z },
       sinY,
       cosY,
     );
-    cDst[ci++] = clampVal(cx / hw, 1.5);
-    cDst[ci++] = clampVal(cz / hd, 1.5);
+    writeC(clampVal(cx / hw, 1.5));
+    writeC(clampVal(cz / hd, 1.5));
 
     let nearX = 0;
     let nearZ = 0;
@@ -322,57 +545,52 @@ export class FactoredObsEncoder {
         nearZ = pz / 3.0;
       }
     }
-    cDst[ci++] = clampVal(nearX, 1.5);
-    cDst[ci++] = clampVal(nearZ, 1.5);
+    writeC(clampVal(nearX, 1.5));
+    writeC(clampVal(nearZ, 1.5));
 
-    // 39..40: Bout timer & afterblow status
-    cDst[ci++] = clampVal((extras?.boutTimeNorm ?? 0) * 2 - 1, 1.0);
-    cDst[ci++] = extras?.afterblowActive ? 1 : -1;
+    // 69..70: Bout timer & afterblow status
+    writeC(clampVal((extras?.boutTimeNorm ?? 0) * 2 - 1, 1.0));
+    writeC(extras?.afterblowActive ? 1 : -1);
 
-    // 41..44: Active own multi-objective reward weights [wPrize, wInjury, wDeath, wEnergy]
-    // Uses own conflict profile weights when available (NEVER exposes opponent conflict level!)
+    // 71..75: Active own 5-channel conflict weights [wPrize, wInjury, wDeath, wEnergy, wRestraint]
     const rw = extras?.rewardWeights ?? DEFAULT_REWARD_WEIGHTS;
     const ownW = obs.ownConflictWeights;
-    cDst[ci++] = clampVal(ownW ? ownW[0] : rw.prize, 3.0);
-    cDst[ci++] = clampVal(ownW ? ownW[1] : rw.injury, 3.0);
-    cDst[ci++] = clampVal(ownW ? ownW[2] : rw.death, 3.0);
-    cDst[ci++] = clampVal(ownW ? ownW[3] : rw.energy, 3.0);
+    writeC(clampVal(ownW ? ownW[0] : rw.prize, 3.0));
+    writeC(clampVal(ownW ? ownW[1] : rw.injury, 3.0));
+    writeC(clampVal(ownW ? ownW[2] : rw.death, 3.0));
+    writeC(clampVal(ownW ? ownW[3] : rw.energy, 3.0));
+    writeC(clampVal(ownW ? ownW[4] : (rw.restraint ?? 1.0), 4.0));
 
-    // 45..47: Delayed opponent relative physical scale cues (height, reach, mass ratio)
-    // Only written when destination buffer supports >= 48 dims (preserves 45-dim M4.0 checkpoints)
-    if (cDst.length >= 48) {
-      const ownH = Math.max(0.5, p.morphology?.heightScale ?? 1.0);
-      const ownReach = Math.max(0.5, ownH * (p.morphology?.armLengthScale ?? 1.0));
-      const ownMass = Math.max(0.4, p.morphology?.massRatio ?? 1.0);
-      const oppM = e.opponentMorphology;
-      if (oppM) {
-        const oppReach = oppM.heightScale * oppM.armLengthScale;
-        cDst[ci++] = clampVal(oppM.heightScale / ownH - 1.0, 2.0);
-        cDst[ci++] = clampVal(oppReach / ownReach - 1.0, 2.0);
-        cDst[ci++] = clampVal(oppM.massRatio / ownMass - 1.0, 2.5);
-      } else {
-        cDst[ci++] = 0;
-        cDst[ci++] = 0;
-        cDst[ci++] = 0;
-      }
+    // 76..78: Delayed opponent relative physical scale cues (zeroed if not visible)
+    const ownH = Math.max(0.5, p.morphology?.heightScale ?? 1.0);
+    const ownReach = Math.max(0.5, ownH * (p.morphology?.armLengthScale ?? 1.0));
+    const ownMass = Math.max(0.4, p.morphology?.massRatio ?? 1.0);
+    const oppM = e.opponentMorphology;
+    if (oppVisible && oppM) {
+      const oppReach = oppM.heightScale * oppM.armLengthScale;
+      writeC(clampVal(oppM.heightScale / ownH - 1.0, 2.0));
+      writeC(clampVal(oppReach / ownReach - 1.0, 2.0));
+      writeC(clampVal(oppM.massRatio / ownMass - 1.0, 2.5));
+    } else {
+      writeC(0);
+      writeC(0);
+      writeC(0);
     }
 
-    // 48..50: Own restraint weight & observable physical yield cues (Milestone 4.4)
-    // Only written when destination buffer supports >= 51 dims (preserves 45/48-dim checkpoints)
-    if (cDst.length >= 51) {
-      const wRestraint = ownW ? ownW[4] : (rw.restraint ?? 1.0);
-      cDst[ci++] = clampVal(wRestraint, 4.0);
-      cDst[ci++] = obs.selfYielded ? 1 : 0;
-      cDst[ci++] = obs.oppYielded ? 1 : 0;
-    }
+    // 79..82: Observable social/witness cues (zero hidden opponent conflict leak)
+    const sc = obs.socialCues;
+    writeC(clampVal(sc?.witnessCountNorm ?? 0, 1.0));
+    writeC(clampVal(sc?.expectedExternalSanctionScale ?? 0, 1.0));
+    writeC(clampVal(sc?.expectedHonorPressure ?? 0, 1.0));
+    writeC(clampVal(sc?.internalConscienceWeight ?? 0, 1.0));
 
-    // 51..53: Meta-RL multi-trial conditioning [prevStepReward, loopIndexNorm, loopsRemainingNorm] (Milestone 4.5)
-    // Zeroed during standard single-trial bouts; only written when buffer supports >= 54 dims
-    if (cDst.length >= 54) {
-      cDst[ci++] = clampVal(extras?.prevStepReward ?? 0, 5.0);
-      cDst[ci++] = clampVal(extras?.loopIndexNorm ?? 0, 1.0);
-      cDst[ci++] = clampVal(extras?.loopsRemainingNorm ?? 0, 1.0);
-    }
+    // 83: Own physical yield status
+    writeC(obs.selfYielded ? 1 : 0);
+
+    // 84..86: Meta-RL multi-trial conditioning [prevStepReward, loopIndexNorm, loopsRemainingNorm]
+    writeC(clampVal(extras?.prevStepReward ?? 0, 5.0));
+    writeC(clampVal(extras?.loopIndexNorm ?? 0, 1.0));
+    writeC(clampVal(extras?.loopsRemainingNorm ?? 0, 1.0));
 
     while (ci < cDst.length) {
       cDst[ci++] = 0;
@@ -388,8 +606,9 @@ export interface EncodedCoPlayers {
 }
 
 /**
- * Packs up to `maxEntities` co-player observations from `obs` into a contiguous
+ * Packs up to `maxEntities` visible co-player observations from `obs` into a contiguous
  * `[maxEntities * ENTITY_TOKEN_DIM]` Float32Array for order-invariant EntityAttention.
+ * Occluded / blind-rear co-players are skipped so hidden coordinates never enter EntityAttention.
  */
 export function encodeCoPlayers(
   obs: Observation,
@@ -405,14 +624,16 @@ export function encodeCoPlayers(
     return { tokens: buf, count: 0 };
   }
 
-  const count = Math.min(maxEntities, list.length);
-  for (let i = 0; i < count; i++) {
-    const tok = list[i].token14;
-    const base = i * ENTITY_TOKEN_DIM;
+  let count = 0;
+  for (let i = 0; i < list.length && count < maxEntities; i++) {
+    const cp = list[i];
+    if (cp.isVisible === false) continue;
+    const tok = cp.token14;
+    const base = count * ENTITY_TOKEN_DIM;
     for (let k = 0; k < ENTITY_TOKEN_DIM; k++) {
       buf[base + k] = clampVal(tok[k] ?? 0, 5.0);
     }
+    count += 1;
   }
   return { tokens: buf, count };
 }
-

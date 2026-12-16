@@ -168,7 +168,7 @@ describe('Simulation Stability, Bioenergetics Calibration & RL Collapse Guardrai
     // Severely fracture head/torso & knock out fighter (zero active muscle torque)
     red.physiology.regions.head.integrity = 0.01;
     red.physiology.regions.head.fractured = true;
-    red.physiology.regions.torso.integrity = 0.2;
+    red.physiology.regions.chest.integrity = 0.2;
     red.physiology.cnsShock = 1.0;
     red.physiology.unconscious = true;
     red.isKnockedDown = true;

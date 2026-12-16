@@ -53,6 +53,26 @@ export const WEAPON_SPECS: Record<WeaponPresetId, WeaponSpec> = {
     hasShield: false,
     optimalRange: 1.65,
   },
+  federschwert: {
+    id: 'federschwert',
+    label: 'Federschwert (Blunted 2H)',
+    mass: 1.5,
+    bladeLength: 0.97,
+    bladeWidth: 0.044,
+    bladeThickness: 0.011,
+    hiltLength: 0.28,
+    crossguardWidth: 0.29,
+    centerOfMassY: 0.16,
+    isBladed: false,
+    isDoubleEdged: false,
+    isTrainingSteel: true,
+    isBluntWeapon: false,
+    isTwoHanded: true,
+    offhandAnchorY: -0.2,
+    offhandGripOffset: { x: 0, y: -0.2, z: 0 },
+    hasShield: false,
+    optimalRange: 1.65,
+  },
   spear: {
     id: 'spear',
     label: 'Spear / Polearm (2H)',
@@ -178,11 +198,15 @@ export function isPaddedGlovePreset(id: WeaponPresetId): boolean {
   return id === 'boxing_gloves' || Boolean(WEAPON_SPECS[id]?.isPaddedGlove);
 }
 
+export function isHeldPrimaryWeapon(spec: WeaponSpec): boolean {
+  return spec.isBladed || Boolean(spec.isBluntWeapon) || Boolean(spec.isTrainingSteel);
+}
+
 /**
  * Physical overall weapon length (meters) for loadout-scaled spawn separation & reach estimation.
  */
 export function getWeaponTotalLength(spec: WeaponSpec): number {
-  if (!spec.isBladed && !spec.isBluntWeapon) return 0;
+  if (!isHeldPrimaryWeapon(spec)) return 0;
   if (spec.isPolearm) {
     return (spec.shaftLength ?? 1.86) + (spec.spearheadLength ?? 0.34);
   }
@@ -674,6 +698,81 @@ export function getWeaponWorldTransform(
 }
 
 /**
+ * Returns weapon local +Y tip offset (meters from weapon origin).
+ */
+export function getWeaponTipLocalY(spec: WeaponSpec): number {
+  if (spec.isPolearm) {
+    const shaftLen = spec.shaftLength ?? 1.86;
+    const headLen = spec.spearheadLength ?? 0.34;
+    return 0.31 + shaftLen * 0.5 + headLen;
+  }
+  if (spec.isBluntWeapon) {
+    return 0.58;
+  }
+  if (spec.bladeLength > 0) {
+    return spec.hiltLength * 0.35 + spec.bladeLength;
+  }
+  return 0;
+}
+
+/**
+ * Returns the true world-space striking tip of a held primary weapon (or fallback hand pos if unarmed/disarmed).
+ */
+export function getWeaponTipWorldPos(
+  rig: EquippedWeaponRig,
+  fallbackHandPos?: Vec3,
+): Vec3 {
+  if (rig.disarmed || !rig.attachedToHand || !isHeldPrimaryWeapon(rig.spec)) {
+    return fallbackHandPos ? { ...fallbackHandPos } : { x: 0, y: 0, z: 0 };
+  }
+  const wTransform = getWeaponWorldTransform(rig);
+  if (!wTransform) {
+    return fallbackHandPos ? { ...fallbackHandPos } : { x: 0, y: 0, z: 0 };
+  }
+  const tipOffset = rotateVec3ByQuat(
+    { x: 0, y: getWeaponTipLocalY(rig.spec), z: 0 },
+    wTransform.rotation,
+  );
+  return addVec3(wTransform.position, tipOffset);
+}
+
+/**
+ * Returns the true world-space linear velocity of the held weapon's tip (v + omega x r).
+ */
+export function getWeaponTipWorldVel(
+  rig: EquippedWeaponRig,
+  fallbackHandVel?: Vec3,
+): Vec3 {
+  if (rig.disarmed || !rig.attachedToHand || !isHeldPrimaryWeapon(rig.spec)) {
+    return fallbackHandVel ? { ...fallbackHandVel } : { x: 0, y: 0, z: 0 };
+  }
+  const wTransform = getWeaponWorldTransform(rig);
+  if (!wTransform) {
+    return fallbackHandVel ? { ...fallbackHandVel } : { x: 0, y: 0, z: 0 };
+  }
+  const tipOffset = rotateVec3ByQuat(
+    { x: 0, y: getWeaponTipLocalY(rig.spec), z: 0 },
+    wTransform.rotation,
+  );
+  return addVec3(wTransform.linvel, crossVec3(wTransform.angvel, tipOffset));
+}
+
+/**
+ * Returns unit weapon longitudinal axis (+Y local) and primary edge axis (+Z local) in world space.
+ */
+export function getWeaponWorldAxisAndEdge(
+  rig: EquippedWeaponRig,
+): { axis: Vec3; edgeNormal: Vec3 } | null {
+  if (rig.disarmed || !rig.attachedToHand || !isHeldPrimaryWeapon(rig.spec)) return null;
+  const wTransform = getWeaponWorldTransform(rig);
+  if (!wTransform) return null;
+  return {
+    axis: normalizeVec3(rotateVec3ByQuat({ x: 0, y: 1, z: 0 }, wTransform.rotation)),
+    edgeNormal: normalizeVec3(rotateVec3ByQuat({ x: 0, y: 0, z: 1 }, wTransform.rotation)),
+  };
+}
+
+/**
  * Returns the world-space blade/head segment endpoints [hilt, tip] for swept-segment
  * anti-tunneling detection on slender swords, spears, and maces.
  */
@@ -681,7 +780,7 @@ export function getWeaponBladeSegmentWorld(
   rig: EquippedWeaponRig,
 ): WeaponBladeSegment | null {
   if (rig.disarmed || !rig.attachedToHand) return null;
-  if (!rig.spec.isBladed && !rig.spec.isBluntWeapon) return null;
+  if (!isHeldPrimaryWeapon(rig.spec)) return null;
   const wTransform = getWeaponWorldTransform(rig);
   if (!wTransform) return null;
 

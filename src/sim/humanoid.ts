@@ -50,16 +50,16 @@ import {
   cloneInitialPhysiology,
   computeHillForceLength,
   computeHillForceVelocity,
+  computeJointActivationCap,
   computeLegMobilityFactors,
   computePassiveElasticTorque,
-  computeRegionActivationCap,
+  computeProstheticLocomotionMultiplier,
   computeStressTremorEuler,
   createPhysiologyState,
   getEffectiveJointRom,
   getJointProstheticSpec,
   isPhysiologicallyIncapacitated,
   JOINT_PEAK_SPEED_RAD_S,
-  jointToRegion,
   type GripMode,
   type InitialPhysiologyConfig,
   type PhysiologyState,
@@ -69,11 +69,14 @@ import type {
   BodyConfig,
   BodyPartName,
   BodyPartSpec,
+  CombatStatus,
   ConflictLevelId,
   FighterId,
+  FighterSocialProfile,
   GuardPoseId,
   JointName,
   Quat,
+  SocialActType,
   TeamId,
   Vec3,
 } from './types';
@@ -954,6 +957,16 @@ export interface HumanoidRig {
   yielded: boolean;
   /** True if fighter disengaged across outer perimeter */
   escaped: boolean;
+  /** Explicit multi-fighter lifecycle status (Ruling 4.6) */
+  combatStatus: CombatStatus;
+  /** True if opponent struck this fighter while yielded, allowing non-perfidious revocation */
+  yieldViolatedByOpponent: boolean;
+  /** Tracks whether this fighter ever yielded and had it honored cleanly */
+  hadPriorHonoredYield: boolean;
+  /** Social acts committed during this encounter for relational evaluation */
+  socialActsCommitted: SocialActType[];
+  /** Optional fighter social profile for relational fallout */
+  socialProfile?: FighterSocialProfile;
   /** Restraint violations committed during this bout */
   restraintViolations: number;
   /** Cumulative impact severity dealt to opposing team this bout */
@@ -962,6 +975,10 @@ export interface HumanoidRig {
   damageTakenFromOpponent: number;
   /** Exact pelvis height above floor immediately after neutral-stance FK spawn/reset */
   spawnedPelvisY: number;
+  /** Initial encounter arousal multiplier for bout start / resets */
+  encounterThreat: number;
+  /** Whether bioenergetics begin pre-warmed or cold-start */
+  warmedUp: boolean;
   /** Smooth initial PD motor authority ramp timer to eliminate frame-0 snap */
   spawnRampTimer: number;
   /** Support-Polygon stability multiplier [0..1] from latest substep */
@@ -1211,6 +1228,7 @@ export function resetHumanoidInPlace(
   rig: HumanoidRig,
   spawnGroundPos: Vec3,
   facingYaw: number,
+  physOptions?: { encounterThreat?: number; warmedUp?: boolean },
 ): void {
   rig.colliders.footL.setFriction(1.55);
   rig.colliders.footR.setFriction(1.55);
@@ -1225,15 +1243,26 @@ export function resetHumanoidInPlace(
   rig.walkPhase = rig.slotIndex % 2 === 0 ? 0 : Math.PI;
   rig.weaponArrestTimer = 0;
   rig.weaponArrestNormal = { x: 0, y: 0, z: 0 };
+  if (physOptions?.encounterThreat !== undefined) {
+    rig.encounterThreat = physOptions.encounterThreat;
+  }
+  if (physOptions?.warmedUp !== undefined) {
+    rig.warmedUp = physOptions.warmedUp;
+  }
   rig.physiology = createPhysiologyState(
     rig.initialPhysiology,
     rig.morphology.conditions,
     rig.metrics.totalMassKg,
+    {
+      composure: rig.morphology.composure,
+      encounterThreat: rig.encounterThreat,
+    },
   );
   rig.bioenergetics = createBioenergeticsState(
     rig.metrics.totalMassKg,
     rig.morphology.vo2Max,
     rig.physiology.bloodFraction,
+    { warmedUp: rig.warmedUp },
   );
   rig.lastSubstepMechanicalWatts = 0;
   for (const jSpec of rig.jointSpecList) {
@@ -1245,6 +1274,10 @@ export function resetHumanoidInPlace(
   rig.yieldHoldTimer = 0;
   rig.yielded = false;
   rig.escaped = false;
+  rig.combatStatus = 'ACTIVE';
+  rig.yieldViolatedByOpponent = false;
+  rig.hadPriorHonoredYield = false;
+  rig.socialActsCommitted = [];
   rig.restraintViolations = 0;
   rig.damageDealtToOpponent = 0;
   rig.damageTakenFromOpponent = 0;
@@ -1267,21 +1300,29 @@ export function spawnHumanoid(
   initialPhysiology?: InitialPhysiologyConfig,
   gripMode?: GripMode,
   slotMeta?: { team?: TeamId; slotIndex?: number; name?: string },
+  physOptions?: { encounterThreat?: number; warmedUp?: boolean },
 ): HumanoidRig {
   const team: TeamId =
     slotMeta?.team ?? (String(fighterId).startsWith('red') ? 'red' : 'blue');
   const slotIndex = slotMeta?.slotIndex ?? resolveFighterSlot(fighterId);
   const fighterName = slotMeta?.name ?? String(fighterId).toUpperCase();
   const scaledSpecs = computeScaledHumanoidSpecs(morphologyInput ?? DEFAULT_MORPHOLOGY);
+  const encounterThreat = physOptions?.encounterThreat ?? 0;
+  const warmedUp = physOptions?.warmedUp ?? true;
   const physiology = createPhysiologyState(
     initialPhysiology,
     scaledSpecs.morphology.conditions,
     scaledSpecs.metrics.totalMassKg,
+    {
+      composure: scaledSpecs.morphology.composure,
+      encounterThreat,
+    },
   );
   const bioenergetics = createBioenergeticsState(
     scaledSpecs.metrics.totalMassKg,
     scaledSpecs.morphology.vo2Max,
     physiology.bloodFraction,
+    { warmedUp },
   );
   const resolvedGripMode: GripMode = gripMode ?? scaledSpecs.morphology.gripMode ?? 'auto';
   const pelvisOrigin: Vec3 = {
@@ -1486,10 +1527,17 @@ export function spawnHumanoid(
     yieldHoldTimer: 0,
     yielded: false,
     escaped: false,
+    combatStatus: 'ACTIVE',
+    yieldViolatedByOpponent: false,
+    hadPriorHonoredYield: false,
+    socialActsCommitted: [],
+    socialProfile: undefined,
     restraintViolations: 0,
     damageDealtToOpponent: 0,
     damageTakenFromOpponent: 0,
     spawnedPelvisY: scaledSpecs.basePelvisY * (0.895 / STANDING_PELVIS_HEIGHT),
+    encounterThreat,
+    warmedUp,
     spawnRampTimer: 0.6,
     lastSupportStability: 1,
     lastComOutsideDist: 0,
@@ -2147,7 +2195,11 @@ export function applyHumanoidPDControl(
   const heightAboveGround = pPos.y - groundY;
   const knockdownMinY = 0.5 * sc.legScale;
   const standRecoveryY = 0.72 * sc.legScale;
-  if (!alive || (heightAboveGround < knockdownMinY && torsoUpY < 0.45)) {
+  if (
+    !alive ||
+    phys.visceralKnockdownTimer > 0.05 ||
+    (heightAboveGround < knockdownMinY && torsoUpY < 0.45)
+  ) {
     rig.knockdownTimer += dt;
     if (rig.knockdownTimer > 0.45) {
       rig.isKnockedDown = true;
@@ -2360,9 +2412,12 @@ export function applyHumanoidPDControl(
     support.supportStability,
     dynamicStrideStability,
   );
+  const visceralFactor = phys.visceralKnockdownTimer > 0.05 ? 0.08 : 1.0;
   const balanceFactor = canStand
-    ? clamp(stiffnessScale, 0.08, 1.8) * tripDipScale * effectiveSupportStability
+    ? clamp(stiffnessScale, 0.08, 1.8) * tripDipScale * effectiveSupportStability * visceralFactor
     : 0;
+  const prostheticGaitMult = computeProstheticLocomotionMultiplier(phys);
+  let gaitMacroSpeed = 0;
 
   if (balanceFactor > 0.01 && hasGroundContact) {
     const tIRatio = sc.torsoInertiaRatio;
@@ -2648,14 +2703,19 @@ export function applyHumanoidPDControl(
     rig.smoothedPelvisVelXZ.x += (pVel.x - rig.smoothedPelvisVelXZ.x) * velAlpha;
     rig.smoothedPelvisVelXZ.z += (pVel.z - rig.smoothedPelvisVelXZ.z) * velAlpha;
     const macroSpeed = Math.hypot(rig.smoothedPelvisVelXZ.x, rig.smoothedPelvisVelXZ.z);
+    gaitMacroSpeed = macroSpeed;
     const pLocomotionRaw =
       horizForce.x * rig.smoothedPelvisVelXZ.x + horizForce.z * rig.smoothedPelvisVelXZ.z;
     const pLocomotion =
       macroSpeed > 0.24
-        ? Math.max(0, pLocomotionRaw) * 0.55 +
-          0.55 * rig.totalMass * (macroSpeed - 0.24) * (macroSpeed - 0.24)
+        ? (Math.max(0, pLocomotionRaw) * 0.55 +
+            0.55 * rig.totalMass * (macroSpeed - 0.24) * (macroSpeed - 0.24)) *
+          prostheticGaitMult
         : 0;
     substepMechanicalWatts += pLocomotion;
+    if (prostheticGaitMult > 1 && macroSpeed > 0.24) {
+      substepExtraMetabolicWatts += (prostheticGaitMult - 1) * (rig.totalMass * 2.6 * macroSpeed);
+    }
   }
 
   // 3. Compute Analytical 2-Bone Leg IK Targets for Left & Right Legs (Morphology-Scaled)
@@ -2977,8 +3037,7 @@ export function applyHumanoidPDControl(
       customTarget?.damping !== undefined
         ? customTarget.damping * jInertia * Math.sqrt(rig.morphology.jointStiffnessScale)
         : jSpec.kd;
-    const region = jointToRegion(jSpec.name);
-    const aCap = computeRegionActivationCap(phys, region);
+    const aCap = computeJointActivationCap(phys, jSpec.name);
     const weak1HScale =
       options?.forcedWeakOneHanded &&
       (jSpec.name === 'shoulderR' || jSpec.name === 'elbowR' || jSpec.name === 'wristR')
@@ -3198,6 +3257,10 @@ export function applyHumanoidPDControl(
       const isElbowJoint = jSpec.name === 'elbowL' || jSpec.name === 'elbowR';
       const isShoulderJoint = jSpec.name === 'shoulderL' || jSpec.name === 'shoulderR';
 
+      const gaitMult =
+        gaitMacroSpeed > 0.24 && (isPosturalLegJoint || isSpineJoint)
+          ? prostheticGaitMult
+          : 1.0;
       const deadband = isPosturalLegJoint ? 2.4 : isSpineJoint ? 0.75 : 0.22;
       const macroAngSpd = Math.hypot(sv.x, sv.y, sv.z);
       if (macroAngSpd > deadband) {
@@ -3206,10 +3269,11 @@ export function applyHumanoidPDControl(
         const weight = isPosturalLegJoint ? 0.14 : isSpineJoint ? 0.65 : 1.0;
         if (rawPower > 0) {
           // Concentric work (cost / 0.25 inside stepBioenergetics)
-          substepMechanicalWatts += rawPower * excessRatio * weight;
+          substepMechanicalWatts += rawPower * excessRatio * weight * gaitMult;
         } else if (rawPower < 0) {
           // Eccentric braking work (cost / 1.25)
-          substepExtraMetabolicWatts += (-rawPower * excessRatio * weight) / ECCENTRIC_EFFICIENCY;
+          substepExtraMetabolicWatts +=
+            (-rawPower * excessRatio * weight * gaitMult) / ECCENTRIC_EFFICIENCY;
         }
       }
 
@@ -3241,7 +3305,7 @@ export function applyHumanoidPDControl(
                 ? 0.95
                 : 0.22;
       if (excessIsoT > 0) {
-        substepExtraMetabolicWatts += excessIsoT * cIso;
+        substepExtraMetabolicWatts += excessIsoT * cIso * gaitMult;
       }
     }
 

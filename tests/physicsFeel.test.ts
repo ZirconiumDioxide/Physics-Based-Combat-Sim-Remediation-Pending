@@ -551,7 +551,7 @@ describe('Milestone 3.6 Physics Fidelity & Grounded Locomotion Verification', ()
     for (const preset of ['longsword', 'spear'] as const) {
       const world = await CombatWorld.create(
         {
-          rulesetId: 'hema_blossfechten',
+          rulesetId: 'hema_harnischfechten',
           arenaId: 'flat_duel',
           redLoadout: preset,
           blueLoadout: preset,

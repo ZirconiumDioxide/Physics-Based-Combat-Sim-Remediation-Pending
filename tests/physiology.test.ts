@@ -7,6 +7,7 @@ import {
   CONTEXT_DIM,
   FactoredObsEncoder,
   PROPRIO_DIM,
+  PROPRIO_IDX,
 } from '../src/rl/v2/factoredObs';
 import { RunningMeanStd } from '../src/rl/v2/normalizer';
 import { computeStepRewardChannels } from '../src/rl/v2/rewardChannels';
@@ -261,10 +262,11 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
 
     const initialEvents = [...t1.events, ...t2.events];
     expect(initialEvents.some((e) => e.type === 'BLEED_START')).toBe(true);
-    expect(world.getFighterRig('red').physiology.bleedRateMlPerSec).toBeGreaterThan(150);
+    expect(world.getFighterRig('red').physiology.bleedRateMlPerSec).toBeGreaterThan(60);
+    expect(world.getFighterRig('red').physiology.bleedRateMlPerSec).toBeLessThanOrEqual(145);
 
     let sawCriticalBleed = initialEvents.some((e) => e.type === 'CRITICAL_BLEED');
-    const totalSteps = 12 * 240; // 12 seconds at 240 Hz
+    const totalSteps = 26 * 240; // 26 seconds under Poiseuille cardiac-bounded decay at 240 Hz
     for (let i = 0; i < totalSteps; i++) {
       const evs = world.stepPhysicsSubstep();
       if (evs.some((e) => e.type === 'CRITICAL_BLEED')) {
@@ -275,11 +277,11 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
     const redRig = world.getFighterRig('red');
     const summary = world.getWoundSummary('red');
     expect(sawCriticalBleed).toBe(true);
-    expect(redRig.physiology.bloodFraction).toBeLessThan(0.5);
+    expect(redRig.physiology.bloodFraction).toBeLessThan(0.62);
     expect(redRig.physiology.hemorrhagicCollapse).toBe(true);
     expect(redRig.isKnockedDown).toBe(true);
     expect(summary.fatal).toBe(true);
-    expect(summary.bloodLostFraction).toBeGreaterThan(0.5);
+    expect(summary.bloodLostFraction).toBeGreaterThan(0.38);
     expect(summary.lacerationCount).toBeGreaterThanOrEqual(2);
     world.dispose();
   });
@@ -362,15 +364,15 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
     const bluePhysAfterReset = world.getFighterRig('blue').physiology;
     expect(bluePhysAfterReset.bloodFraction).toBe(1.0);
     expect(bluePhysAfterReset.bleedRateMlPerSec).toBe(0);
-    expect(bluePhysAfterReset.stress).toBe(0);
-    expect(bluePhysAfterReset.regions.torso.fractured).toBe(false);
+    expect(bluePhysAfterReset.stress).toBeCloseTo(0.65 * (1 - 0.55), 5);
+    expect(bluePhysAfterReset.regions.chest.fractured).toBe(false);
     expect(world.getFighterRig('red').physiology.regions.legL.prosthetic).toBe(true);
     world.dispose();
   });
 
-  it('6. RL 2.0 encodes 51-dim physiology cues, upgrades legacy 46-dim checkpoints with exact equivalence, and feeds injury/death channels', async () => {
-    expect(PROPRIO_DIM).toBe(51);
-    expect(CONTEXT_DIM).toBeGreaterThanOrEqual(48);
+  it('6. RL 2.0 encodes 97-dim physiology cues, upgrades legacy 46-dim checkpoints with exact equivalence, and feeds injury/death channels', async () => {
+    expect(PROPRIO_DIM).toBe(97);
+    expect(CONTEXT_DIM).toBeGreaterThanOrEqual(87);
 
     const world = await CombatWorld.create(
       {
@@ -406,11 +408,11 @@ describe('Milestone 4.2: Localized Disabling Physiology, Hill Actuators, Bleed, 
     const obs = world.getObservation('red');
     const encoder = new FactoredObsEncoder();
     const { proprio, context } = encoder.encode(obs);
-    expect(proprio.length).toBe(51);
-    expect(context.length).toBeGreaterThanOrEqual(48);
-    expect(proprio[44]).toBeLessThan(0.5); // armRIntegrity degraded
-    expect(proprio[48]).toBeGreaterThan(0.1); // bleedRate * 10 > 0
-    expect(proprio[49]).toBeGreaterThan(0.1); // stress > 0
+    expect(proprio.length).toBe(PROPRIO_DIM);
+    expect(context.length).toBeGreaterThanOrEqual(CONTEXT_DIM);
+    expect(proprio[PROPRIO_IDX.armRIntegrity]).toBeLessThan(0.5); // armRIntegrity degraded
+    expect(proprio[PROPRIO_IDX.bleedRateNorm]).toBeGreaterThan(0.1); // bleedRateNorm > 0
+    expect(proprio[PROPRIO_IDX.stress]).toBeGreaterThan(0.1); // stress > 0
 
     // Legacy 46-dim proprio / 45-dim context checkpoint upgrades to 51/48 with exact output equivalence!
     const legacyArch = {

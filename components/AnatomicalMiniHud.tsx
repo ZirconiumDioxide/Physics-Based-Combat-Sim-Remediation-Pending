@@ -74,10 +74,24 @@ export function AnatomicalMiniHud({ side, physiology }: AnatomicalMiniHudProps) 
         title={limbTitle('Head', regions?.head)}
         className={`absolute left-[9px] top-0 h-[8px] w-[8px] rounded-[2px] border ${getLimbClass(regions?.head)}`}
       />
-      {/* Torso */}
+      {/* Clavicles */}
       <div
-        title={limbTitle('Torso', regions?.torso)}
-        className={`absolute left-[7px] top-[10px] h-[14px] w-[12px] rounded-[2px] border ${getLimbClass(regions?.torso)}`}
+        title={limbTitle('Left Clavicle', regions?.clavicleL)}
+        className={`absolute left-[6px] top-[9.5px] h-[2.5px] w-[6px] rounded-[1px] border ${getLimbClass(regions?.clavicleL)}`}
+      />
+      <div
+        title={limbTitle('Right Clavicle', regions?.clavicleR)}
+        className={`absolute right-[6px] top-[9.5px] h-[2.5px] w-[6px] rounded-[1px] border ${getLimbClass(regions?.clavicleR)}`}
+      />
+      {/* Chest */}
+      <div
+        title={limbTitle('Chest', regions?.chest)}
+        className={`absolute left-[7px] top-[12px] h-[7px] w-[12px] rounded-[2px] border ${getLimbClass(regions?.chest)}`}
+      />
+      {/* Abdomen */}
+      <div
+        title={limbTitle('Abdomen', regions?.abdomen)}
+        className={`absolute left-[7.5px] top-[19px] h-[6px] w-[11px] rounded-[2px] border ${getLimbClass(regions?.abdomen)}`}
       />
       {/* Left Arm */}
       <div

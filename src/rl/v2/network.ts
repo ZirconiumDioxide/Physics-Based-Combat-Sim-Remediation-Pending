@@ -5,7 +5,12 @@
 // 100% headless TypeScript (zero React/DOM/Three imports).
 
 import type { MorphologyProfile } from '../../sim/morphology';
-import { ACTION_DIM, YIELD_ACTION_INDEX, YIELD_INIT_BIAS } from '../actionAdapter';
+import {
+  ACTION_DIM,
+  mapLegacyActionIndex,
+  YIELD_ACTION_INDEX,
+  YIELD_INIT_BIAS,
+} from '../actionAdapter';
 import { SeededPRNG } from '../prng';
 import {
   backwardEntityAttention,
@@ -1333,10 +1338,10 @@ export class RL2ActorCritic {
     const proprioRms = RunningMeanStd.fromJSON(json.proprioRms);
     const contextRms = RunningMeanStd.fromJSON(json.contextRms);
 
-    // Transparently upgrade legacy 14D-action / 4-channel-critic checkpoints to 15D / 5-channel
-    // while keeping proprioDim / contextDim / entityAttnDim intact for exact M4.2/M4.3 compatibility.
-    const needsActionUpgrade = json.arch.actionDim === 14 && ACTION_DIM === 15;
-    const needsCriticUpgrade = json.arch.valueChannels === 4 && VALUE_CHANNELS === 5;
+    // Transparently upgrade legacy 14D/15D-action and 4-channel-critic checkpoints to 22D / 5-channel
+    // while keeping proprioDim / contextDim / entityAttnDim intact for exact legacy compatibility.
+    const needsActionUpgrade = json.arch.actionDim < ACTION_DIM;
+    const needsCriticUpgrade = json.arch.valueChannels < VALUE_CHANNELS;
     if (needsActionUpgrade || needsCriticUpgrade) {
       const targetArch: RL2ArchConfig = {
         ...json.arch,
@@ -1355,9 +1360,9 @@ export class RL2ActorCritic {
   }
 
   /**
-   * Seamlessly upgrades a Milestone 4.0-4.3 checkpoint (e.g., proprioDim 46, contextDim 45/48,
-   * entityAttnDim 0, actionDim 14, valueChannels 4) to a wider target architecture
-   * (e.g., proprioDim 51, contextDim 51, entityAttnDim 16, actionDim 15, valueChannels 5).
+   * Seamlessly upgrades a legacy checkpoint (e.g., proprioDim 46/51, contextDim 45/48/51/54,
+   * entityAttnDim 0, actionDim 14/15, valueChannels 4) to a wider target architecture
+   * (including 97D proprio, 87D context, 16D EntityAttention, 22D symmetric action, 5 value channels).
    * Preserves exact learned motor outputs & neutral initial yield bias (-1.2).
    */
   public static upgradeCheckpointToArch(
@@ -1465,8 +1470,10 @@ export class RL2ActorCritic {
       } else if (dstSlice.name.startsWith('exp') && dstSlice.name.endsWith('W2')) {
         dstNet.params.fill(0, dstSlice.offset, dstSlice.offset + dstSlice.length);
         for (let r = 0; r < oldADim; r++) {
+          const dstR = newADim > oldADim ? mapLegacyActionIndex(r, oldADim) : r;
+          if (dstR < 0 || dstR >= newADim) continue;
           const srcRow = srcSlice.offset + r * expH;
-          const dstRow = dstSlice.offset + r * expH;
+          const dstRow = dstSlice.offset + dstR * expH;
           for (let c = 0; c < expH; c++) {
             dstNet.params[dstRow + c] = srcNet.params[srcRow + c];
           }
@@ -1474,15 +1481,19 @@ export class RL2ActorCritic {
       } else if (dstSlice.name.startsWith('exp') && dstSlice.name.endsWith('B2')) {
         dstNet.params.fill(0, dstSlice.offset, dstSlice.offset + dstSlice.length);
         for (let r = 0; r < oldADim; r++) {
-          dstNet.params[dstSlice.offset + r] = srcNet.params[srcSlice.offset + r];
+          const dstR = newADim > oldADim ? mapLegacyActionIndex(r, oldADim) : r;
+          if (dstR < 0 || dstR >= newADim) continue;
+          dstNet.params[dstSlice.offset + dstR] = srcNet.params[srcSlice.offset + r];
         }
-        if (oldADim <= YIELD_ACTION_INDEX && newADim > YIELD_ACTION_INDEX) {
+        if (oldADim <= 14 && newADim > YIELD_ACTION_INDEX) {
           dstNet.params[dstSlice.offset + YIELD_ACTION_INDEX] = YIELD_INIT_BIAS;
         }
       } else if (dstSlice.name === 'logStd') {
         dstNet.params.fill(-0.7, dstSlice.offset, dstSlice.offset + dstSlice.length);
         for (let r = 0; r < oldADim; r++) {
-          dstNet.params[dstSlice.offset + r] = srcNet.params[srcSlice.offset + r];
+          const dstR = newADim > oldADim ? mapLegacyActionIndex(r, oldADim) : r;
+          if (dstR < 0 || dstR >= newADim) continue;
+          dstNet.params[dstSlice.offset + dstR] = srcNet.params[srcSlice.offset + r];
         }
       } else if (dstSlice.name === 'critW2') {
         dstNet.params.fill(0, dstSlice.offset, dstSlice.offset + dstSlice.length);

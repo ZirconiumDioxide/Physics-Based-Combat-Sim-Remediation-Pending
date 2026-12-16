@@ -311,7 +311,7 @@ export class TimeLoopController implements AgentController {
       }
       activeCueLabel = 'Prefix Lock';
     } else {
-      // 2. Encode base action into canonical 15D continuous space
+      // 2. Encode base action into canonical 22D continuous space
       finalVec = encodeFighterActionToRL(baseAction, obs, dt, 1.0);
 
       // 3. Smoothly blend active TimelineCues via raised-cosine envelopes
@@ -348,10 +348,10 @@ export class TimeLoopController implements AgentController {
         finalVec[3] += b[2] * 0.45;
         finalVec[4] += b[3] * 0.25 - b[4] * 0.15;
         finalVec[5] += b[3] * 0.35;
-        finalVec[6] += b[3] * 0.4 - b[4] * 0.35;
-        finalVec[9] += b[3] * 0.45 - b[4] * 0.25;
-        finalVec[10] += b[3] * 0.25 + b[5] * 0.2;
-        finalVec[12] += b[4] * 0.35;
+        finalVec[8] += b[3] * 0.4 - b[4] * 0.35;
+        finalVec[11] += b[3] * 0.45 - b[4] * 0.25;
+        finalVec[12] += b[3] * 0.25 + b[5] * 0.2;
+        finalVec[15] += b[4] * 0.35;
       }
 
       // 5. Apply deterministic Diegetic Mental Strain (subtle tremor/hesitation after 10+ deaths)
@@ -361,13 +361,13 @@ export class TimeLoopController implements AgentController {
         const tremorA = Math.sin(phase) * 0.12 * s;
         const tremorB = Math.cos(phase * 1.37 + 1.1) * 0.14 * s;
         // Slight guard/wrist tremor & micro-hesitation under severe mental strain
-        finalVec[6] += tremorA * 0.65;
-        finalVec[10] += tremorA;
-        finalVec[11] += tremorB;
+        finalVec[8] += tremorA * 0.65;
+        finalVec[12] += tremorA;
+        finalVec[13] += tremorB;
         finalVec[0] *= 1 - 0.12 * s;
       }
 
-      // 6. Clamp to valid 15D domain
+      // 6. Clamp to valid 22D domain
       for (let i = 0; i < MOTOR_ACTION_DIM; i++) {
         finalVec[i] = clamp(Number.isFinite(finalVec[i]) ? finalVec[i] : 0, -1, 1);
       }
@@ -378,7 +378,7 @@ export class TimeLoopController implements AgentController {
       );
     }
 
-    // 7. Record executed 15D vector verbatim into the action tape
+    // 7. Record executed 22D vector verbatim into the action tape
     this.actionTape.push(new Float32Array(finalVec));
     this.stepIndex += 1;
 
@@ -405,12 +405,14 @@ export class TimeLoopController implements AgentController {
         lerpToward(1, 0.95, 0.88 * w);
         lerpToward(0, 0.12, 0.35 * w);
         lerpToward(5, -0.22, 0.4 * w);
+        lerpToward(6, 0.22, 0.4 * w);
         break;
       }
       case 'SIDESTEP_RIGHT': {
         lerpToward(1, -0.95, 0.88 * w);
         lerpToward(0, 0.12, 0.35 * w);
         lerpToward(5, 0.22, 0.4 * w);
+        lerpToward(6, -0.22, 0.4 * w);
         break;
       }
       case 'DUCK_EVADE': {
@@ -419,21 +421,22 @@ export class TimeLoopController implements AgentController {
         lerpToward(4, 0.58, 0.75 * w);
         lerpToward(0, -0.42, 0.55 * w);
         lerpToward(1, 0.35, 0.4 * w);
-        lerpToward(6, -0.55, 0.6 * w);
-        lerpToward(9, -0.65, 0.6 * w);
+        lerpToward(6, 0.2, 0.35 * w);
+        lerpToward(8, -0.55, 0.6 * w);
+        lerpToward(11, -0.65, 0.6 * w);
         break;
       }
       case 'FEINT_BAIT': {
         // First half: quick step-in & raised threat; second half: crisp pull-back & angle shift
         if (progress < 0.48) {
           lerpToward(0, 0.72, 0.8 * w);
-          lerpToward(6, -0.72, 0.8 * w);
-          lerpToward(9, 0.38, 0.65 * w);
+          lerpToward(8, -0.72, 0.8 * w);
+          lerpToward(11, 0.38, 0.65 * w);
         } else {
           lerpToward(0, -0.78, 0.85 * w);
           lerpToward(1, 0.62, 0.7 * w);
-          lerpToward(6, -0.22, 0.6 * w);
-          lerpToward(9, -0.45, 0.6 * w);
+          lerpToward(8, -0.22, 0.6 * w);
+          lerpToward(11, -0.45, 0.6 * w);
         }
         break;
       }
@@ -445,25 +448,26 @@ export class TimeLoopController implements AgentController {
         lerpToward(5, 0.58, 0.7 * w);
         // Windup in first 30%, explosive cut/thrust extension in remainder
         if (progress < 0.3) {
-          lerpToward(6, -0.78, 0.85 * w);
-          lerpToward(9, -0.15, 0.6 * w);
+          lerpToward(8, -0.78, 0.85 * w);
+          lerpToward(11, -0.15, 0.6 * w);
         } else {
-          lerpToward(6, 0.55, 0.88 * w);
-          lerpToward(9, 0.92, 0.88 * w);
-          lerpToward(10, 0.48, 0.7 * w);
-          lerpToward(11, 0.08, 0.6 * w);
+          lerpToward(7, 0.45, 0.6 * w);
+          lerpToward(8, 0.55, 0.88 * w);
+          lerpToward(11, 0.92, 0.88 * w);
+          lerpToward(12, 0.48, 0.7 * w);
+          lerpToward(13, 0.08, 0.6 * w);
         }
         break;
       }
       case 'DEFENSIVE_GUARD': {
         lerpToward(0, -0.35, 0.65 * w);
         lerpToward(3, -0.25, 0.5 * w);
-        lerpToward(6, -0.35, 0.82 * w);
-        lerpToward(7, 0.38, 0.75 * w);
-        lerpToward(9, -0.42, 0.78 * w);
-        lerpToward(10, 0.32, 0.7 * w);
-        lerpToward(12, 0.45, 0.8 * w);
-        lerpToward(13, 0.42, 0.75 * w);
+        lerpToward(8, -0.35, 0.82 * w);
+        lerpToward(9, 0.38, 0.75 * w);
+        lerpToward(11, -0.42, 0.78 * w);
+        lerpToward(12, 0.32, 0.7 * w);
+        lerpToward(15, 0.45, 0.8 * w);
+        lerpToward(18, 0.42, 0.75 * w);
         break;
       }
       case 'SHOVE_PROP': {
@@ -478,10 +482,10 @@ export class TimeLoopController implements AgentController {
         }
         lerpToward(0, 0.95, 0.88 * w);
         lerpToward(4, 0.62, 0.75 * w);
-        lerpToward(6, -0.32, 0.75 * w);
-        lerpToward(9, 0.85, 0.82 * w);
-        lerpToward(12, -0.35, 0.8 * w);
-        lerpToward(13, 0.88, 0.85 * w);
+        lerpToward(8, -0.32, 0.75 * w);
+        lerpToward(11, 0.85, 0.82 * w);
+        lerpToward(15, -0.35, 0.8 * w);
+        lerpToward(18, 0.88, 0.85 * w);
         break;
       }
       case 'BLUFF_INTIMIDATE': {
@@ -491,9 +495,9 @@ export class TimeLoopController implements AgentController {
         lerpToward(0, 0.62, 0.72 * w);
         lerpToward(3, 0.55, 0.85 * w);
         lerpToward(4, -0.22, 0.7 * w);
-        lerpToward(6, -0.85, 0.85 * w);
-        lerpToward(7, -0.35, 0.7 * w);
-        lerpToward(9, 0.42, 0.65 * w);
+        lerpToward(8, -0.85, 0.85 * w);
+        lerpToward(9, -0.35, 0.7 * w);
+        lerpToward(11, 0.42, 0.65 * w);
         break;
       }
       case 'CONFLICT_SHIFT': {
@@ -515,15 +519,15 @@ export class TimeLoopController implements AgentController {
           override === 'combat_sport' ||
           override === 'submission'
         ) {
-          lerpToward(6, -0.28, 0.55 * w);
-          lerpToward(12, 0.35, 0.55 * w);
+          lerpToward(8, -0.28, 0.55 * w);
+          lerpToward(15, 0.35, 0.55 * w);
         } else if (
           override === 'bloodlust' ||
           override === 'no_quarter' ||
           override === 'lethal'
         ) {
           lerpToward(0, 0.75, 0.68 * w);
-          lerpToward(9, 0.55, 0.6 * w);
+          lerpToward(11, 0.55, 0.6 * w);
           vec[YIELD_ACTION_INDEX] = -1.2;
         }
         break;

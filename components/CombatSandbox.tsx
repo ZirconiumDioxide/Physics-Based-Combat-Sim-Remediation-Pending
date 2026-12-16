@@ -138,6 +138,7 @@ function calloutColorClass(type: HitType): string {
     case 'SURRENDER_EXECUTED':
       return 'text-rose-100 border-rose-500/90 bg-[#3a0d16]/95';
     case 'RESTRAINT_VIOLATION':
+    case 'PERFIDY':
       return 'text-violet-100 border-violet-400/90 bg-[#2b1238]/95';
     case 'ESCALATION':
       return 'text-orange-100 border-orange-400/90 bg-[#381b0c]/95';

@@ -13,6 +13,7 @@ import type {
 } from './bioenergetics';
 import type { MorphologyProfile } from './morphology';
 import type {
+  EraMedicalTech,
   GripMode,
   IncapacitationReason,
   InitialPhysiologyConfig,
@@ -20,6 +21,15 @@ import type {
   PhysiologySnapshot,
   WoundSummary,
 } from './physiology';
+import type {
+  CommunityId,
+  EncounterWitness,
+  FighterSocialProfile,
+  NormativeCode,
+  SocialActType,
+  SocialFalloutResult,
+  TestimonyPacket,
+} from './socialModel';
 export type {
   BioEconomicLedger,
   BioEconomicOutcome,
@@ -38,6 +48,7 @@ export type { MorphologyMetrics, MorphologyPresetId, MorphologyProfile } from '.
 export type {
   AnatomicalCondition,
   AnatomicalRegion,
+  EraMedicalTech,
   GripMode,
   IncapacitationReason,
   InitialPhysiologyConfig,
@@ -45,6 +56,15 @@ export type {
   PhysiologySnapshot,
   WoundSummary,
 } from './physiology';
+export type {
+  CommunityId,
+  EncounterWitness,
+  FighterSocialProfile,
+  NormativeCode,
+  SocialActType,
+  SocialFalloutResult,
+  TestimonyPacket,
+};
 
 export interface Vec3 {
   x: number;
@@ -62,6 +82,12 @@ export interface Quat {
 export type TeamId = 'red' | 'blue';
 export type FighterId = 'red' | 'blue' | 'red_2' | 'blue_2' | 'blue_3' | (string & {});
 export type MatchFormat = '1v1' | '1v2' | '1v3' | '2v2';
+export type CombatStatus =
+  | 'ACTIVE'
+  | 'YIELDED'
+  | 'ESCAPED'
+  | 'INCAPACITATED'
+  | 'RINGED_OUT';
 
 export interface FighterSpawnSpec {
   id: FighterId;
@@ -76,6 +102,8 @@ export interface FighterSpawnSpec {
   conflictLevel?: ConflictLevelSelection;
   /** Optional per-fighter override for mid-bout dynamic escalation on fracture/bleed */
   allowEscalation?: boolean;
+  /** Optional relational community & internalized normative code profile */
+  socialProfile?: FighterSocialProfile;
 }
 
 export type BodyPartName =
@@ -120,6 +148,7 @@ export type JointName =
 export type WeaponPresetId =
   | 'arming_sword'
   | 'longsword'
+  | 'federschwert'
   | 'spear'
   | 'sword_buckler'
   | 'mace'
@@ -146,6 +175,8 @@ export type ArmorMaterialMap = Record<BodyPartName, ArmorMaterialProfile>;
 
 export type RulesetId =
   | 'hema_blossfechten'
+  | 'hema_tournament'
+  | 'earnest_duel'
   | 'hema_harnischfechten'
   | 'unarmed_boxing'
   | 'ring_out'
@@ -206,6 +237,7 @@ export interface WeaponSpec {
   centerOfMassY: number;
   isBladed: boolean;
   isDoubleEdged?: boolean;
+  isTrainingSteel?: boolean;
   isPaddedGlove?: boolean;
   isBluntWeapon?: boolean;
   armorPenetration?: number;
@@ -292,9 +324,7 @@ export interface Ruleset {
   armorPreset?: ArmorPresetId;
   armorMaterialMap?: ArmorMaterialMap;
   armorMap: Partial<Record<BodyPartName, number>>;
-  cutLethality: number;
-  thrustLethality: number;
-  bluntLethality: number;
+  isSportRuleset: boolean;
   afterblowEnabled: boolean;
   afterblowWindowSec: number;
   cleanHitScore: number;
@@ -321,6 +351,7 @@ export type HitType =
   | 'HEMORRHAGIC_COLLAPSE'
   | 'CNS_KNOCKOUT'
   | 'STRUCTURAL_COLLAPSE'
+  | 'VISCERAL_KNOCKDOWN'
   | 'FRIENDLY_FIRE'
   | 'TRIPPED'
   | 'ESCALATION'
@@ -328,6 +359,7 @@ export type HitType =
   | 'SURRENDER_ACCEPTED'
   | 'SURRENDER_EXECUTED'
   | 'RESTRAINT_VIOLATION'
+  | 'PERFIDY'
   | 'ESCAPED';
 
 export interface CombatEvent {
@@ -368,12 +400,39 @@ export interface Action {
   jointTargets: Partial<Record<JointName, JointTarget>>;
   wristPitch?: number;
   wristRoll?: number;
-  /** 15th RL action output: ReLU(tanh(raw)) in [0, 1] — sustained > 0.72 for 0.45s triggers physical YIELD */
+  /** 22nd RL action output (YIELD_ACTION_INDEX = 21): ReLU(tanh(raw)) in [0, 1] — sustained > 0.72 for 0.45s triggers physical YIELD */
   yieldIntent?: number;
+  /** Optional internal death-risk estimate [0, 1] for cognitive escalation */
+  vDeathEstimate?: number;
   intentLabel: string;
   isAttacking: boolean;
   attackPhase: 'idle' | 'windup' | 'active' | 'recovery';
   guardPose: GuardPoseId;
+}
+
+export interface AudioPresenceCue {
+  /** Normalized bearing sin/cos in heading-local XZ plane toward loudest unseen sound */
+  bearingSin: number;
+  bearingCos: number;
+  /** Normalized distance in [0, 1] (0 = adjacent, 1 = >= 10m / silent) */
+  distNorm: number;
+  /** Auditory intensity in [0, 1] (0 = silent / clearly visible, >0 = brisk motion or clash behind/occluded) */
+  intensity: number;
+}
+
+export interface OpponentArmorSummary {
+  headPlate: number;
+  chestPlate: number;
+  abdomenPlate: number;
+  limbPlate: number;
+  hasShield: boolean;
+}
+
+export interface ObservableSocialCues {
+  witnessCountNorm: number;
+  expectedExternalSanctionScale: number;
+  expectedHonorPressure: number;
+  internalConscienceWeight: number;
 }
 
 export interface ProprioObservation {
@@ -391,6 +450,8 @@ export interface ProprioObservation {
   hasOffhandItem: boolean;
   weaponPos: Vec3 | null;
   weaponVel: Vec3 | null;
+  weaponAxisWorld?: Vec3 | null;
+  weaponEdgeNormalWorld?: Vec3 | null;
   bladeContactForce: Vec3;
   bladeContactMagnitude: number;
   jointAngles: Partial<Record<JointName, Vec3>>;
@@ -418,6 +479,10 @@ export interface CoPlayerObservation {
   isAlly: boolean;
   alive: boolean;
   staggered: boolean;
+  /** Head-gaze visual visibility & occlusion flags (false when outside +/-100 deg cone or behind wall/pillar) */
+  isVisible: boolean;
+  visibility: number;
+  gazeAngleRad: number;
   /** Heading-local relative pelvis position (m) */
   relPos: Vec3;
   /** Heading-local relative horizontal velocity [vx, vz] (m/s) */
@@ -426,7 +491,7 @@ export interface CoPlayerObservation {
   facingDot: number;
   /** Heading-local relative weapon tip position (m) */
   weaponTipRel: Vec3;
-  /** Minimum anatomical integrity across co-player's 6 body regions (0..1) */
+  /** Minimum anatomical integrity across co-player's 9 body regions (0..1) */
   integrityMin: number;
   /** Co-player reach scale (heightScale * armLengthScale) */
   reachRatio: number;
@@ -443,9 +508,16 @@ export interface EntityObservation {
   opponentHeadPos: Vec3;
   opponentWeaponPos: Vec3 | null;
   opponentWeaponVel: Vec3 | null;
-  opponentIsAttacking: boolean;
-  opponentAttackPhase: 'idle' | 'windup' | 'active' | 'recovery';
+  opponentWeaponTipPos: Vec3 | null;
+  opponentWeaponTipVel: Vec3 | null;
+  opponentVisible: boolean;
+  opponentVisibility: number;
+  opponentGazeAngleRad: number;
   opponentAlive: boolean;
+  opponentYielded: boolean;
+  opponentHasWeapon: boolean;
+  opponentArmorSummary?: OpponentArmorSummary;
+  audioPresence?: AudioPresenceCue;
   /** Relative opponent biomechanical scale cues (delayed visual perception) */
   opponentMorphology?: {
     heightScale: number;
@@ -479,6 +551,12 @@ export interface Observation {
   coPlayers?: CoPlayerObservation[];
   /** Heading-local [relX, relZ, dist] to nearest trippable hazard (mirrors entities.nearestTrippable) */
   nearestTrippable?: [number, number, number];
+  /** 8 egocentric normalized obstacle clearance rays every 45 deg around heading [0..1] */
+  obstacleRays8?: number[];
+  /** Heading-local [dirX, dirZ, distNorm] bearing to nearest escape exit or perimeter edge */
+  escapeExitBearing?: [number, number, number];
+  /** Strictly observable social/witness framing cues (never opponent hidden conflict level) */
+  socialCues?: ObservableSocialCues;
   weaponPreset: WeaponPresetId;
   rulesetId: RulesetId;
   arenaBounds: { halfWidth: number; halfDepth: number; floorY: number };
@@ -486,7 +564,7 @@ export interface Observation {
   ownConflictWeights?: [number, number, number, number, number];
   /** Own physical yield status (true once weapon dropped & submissive posture entered) */
   selfYielded?: boolean;
-  /** Physically observable opponent yield status (weapon dropped & hands raised/shielding) */
+  /** Visually delayed observable opponent yield status (matches entities.opponentYielded) */
   oppYielded?: boolean;
 }
 
@@ -535,6 +613,19 @@ export interface SimConfig {
   terminateOnClinchStalemate?: boolean;
   floorFrictionOverride?: number;
   weaponMassScale?: number;
+  /** Whether fighters begin warmed up (~35% VO2 kinetics) vs cold ambush (1 MET); defaults true */
+  warmedUp?: boolean;
+  /** Medical care era for post-bout sepsis & mortality estimation; defaults 'premodern' */
+  eraMedicalTech?: EraMedicalTech;
+  /** Optional witness list for relational testimony & social norm enforcement */
+  witnesses?: EncounterWitness[];
+  /** Decoupled explicit economic/dominance stake value overriding conflict profile default */
+  stakeValue?: number;
+  /** Optional relational social profiles for Red & Blue fighters */
+  redSocialProfile?: FighterSocialProfile;
+  blueSocialProfile?: FighterSocialProfile;
+  /** Optional cognitive vDeath risk threshold in [0, 1] enabling subjective threat escalation */
+  cognitiveEscalationThreshold?: number;
 }
 
 export interface BodyTransformSnapshot {
@@ -608,6 +699,8 @@ export interface FighterStatusSnapshot {
   initialConflictLevel?: ConflictLevelId;
   /** True if fighter escalated conflict level mid-bout */
   escalated?: boolean;
+  /** Explicit lifecycle status of the fighter ('ACTIVE' | 'YIELDED' | 'ESCAPED' | 'INCAPACITATED' | 'RINGED_OUT') */
+  combatStatus?: CombatStatus;
   /** True once fighter physically yielded (dropped weapon & entered defensive cover) */
   yielded?: boolean;
   /** True if fighter crossed disengagement perimeter cleanly */

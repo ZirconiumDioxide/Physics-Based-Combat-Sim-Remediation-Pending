@@ -28,11 +28,23 @@ export interface PlainLabelMeta {
 }
 
 export const RULESET_UI_LABELS: Record<RulesetId, PlainLabelMeta> = {
+  hema_tournament: {
+    label: 'HEMA Tournament (Federschwert)',
+    shortLabel: 'Tournament',
+    description:
+      'Blunted steel feder scoring with 0.8s afterblow & referee clinch breaks',
+  },
+  earnest_duel: {
+    label: 'Earnest Sword Duel (Sharp)',
+    shortLabel: 'Earnest Duel',
+    description:
+      'Sharp steel in earnest: zero point stoppages, zero bells, zero clinch breaks',
+  },
   hema_blossfechten: {
     label: 'Unarmored Sword Duel',
     shortLabel: 'Sword Duel',
     description:
-      'Lethal edge-aligned cuts; mutual double hits punish both fighters',
+      'Sharp steel duel; mutual double hits punish both fighters',
   },
   hema_harnischfechten: {
     label: 'Armored Plate Combat',
@@ -109,6 +121,7 @@ export const CONFLICT_UI_LABELS: Record<ConflictLevelSelection, PlainLabelMeta> 
 export const WEAPON_UI_LABELS: Record<WeaponPresetId, { label: string; shortLabel: string }> = {
   arming_sword: { label: 'Arming Sword', shortLabel: 'Sword' },
   longsword: { label: 'Longsword (2H)', shortLabel: 'Longsword' },
+  federschwert: { label: 'Federschwert (Blunt Training)', shortLabel: 'Feder' },
   spear: { label: 'Spear (2H)', shortLabel: 'Spear' },
   sword_buckler: { label: 'Sword & Buckler', shortLabel: 'Sword & Buckler' },
   mace: { label: 'War Mace', shortLabel: 'War Mace' },
@@ -361,6 +374,7 @@ const HIGH_IMPACT_ALWAYS_SHOW = new Set<CombatEvent['type']>([
   'SURRENDER_EXECUTED',
   'ESCALATION',
   'ESCAPED',
+  'PERFIDY',
 ]);
 
 /**
@@ -422,6 +436,8 @@ export function formatFloatingCalloutLabel(
       return 'SURRENDER';
     case 'SURRENDER_EXECUTED':
       return 'NO MERCY';
+    case 'PERFIDY':
+      return 'PERFIDY!';
     case 'ESCALATION':
       return 'ESCALATED';
     case 'ESCAPED':

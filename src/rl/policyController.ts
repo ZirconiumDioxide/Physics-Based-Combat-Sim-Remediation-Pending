@@ -144,8 +144,10 @@ export class DefensiveEvaluationBot implements AgentController {
     const dx = obs.entities.opponentPelvisPos.x - obs.proprio.pelvisPos.x;
     const dz = obs.entities.opponentPelvisPos.z - obs.proprio.pelvisPos.z;
     const dist = Math.max(0.01, Math.hypot(dx, dz));
-    // Strong reactive defensive parry whenever opponent winds up or advances inside 1.9m
-    if (obs.entities.opponentIsAttacking && dist < 1.95) {
+    // Strong reactive defensive parry whenever visible opponent blade tip swings briskly inside 1.95m
+    const oppWVel = obs.entities.opponentWeaponTipVel ?? obs.entities.opponentWeaponVel;
+    const oppWSpeed = oppWVel ? Math.hypot(oppWVel.x, oppWVel.y, oppWVel.z) : 0;
+    if (obs.entities.opponentVisible && oppWSpeed > 2.6 && dist < 1.95) {
       act.jointTargets = {
         ...act.jointTargets,
         shoulderR: { eulerXYZ: { x: -1.32, y: 0.48, z: 0.28 }, stiffness: 235 },

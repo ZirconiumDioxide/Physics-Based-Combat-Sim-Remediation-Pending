@@ -233,7 +233,7 @@ describe('Remediation R3: Dossier II Rulings 2.1–2.6', () => {
       partDamageMultiplier: 1.0,
       armorRating: 0,
       armorMaterial: ARMOR_PRESETS.unarmored.chest,
-      ruleset: { ...bloss, cutLethality: 1.0 },
+      ruleset: bloss,
     });
     const mailCut = evaluateCombatHit({
       weaponRotation: { x: 0, y: 0, z: 0, w: 1 },
@@ -247,7 +247,7 @@ describe('Remediation R3: Dossier II Rulings 2.1–2.6', () => {
       partDamageMultiplier: 1.0,
       armorRating: 0.55,
       armorMaterial: ARMOR_PRESETS.mail.chest,
-      ruleset: { ...bloss, cutLethality: 1.0 },
+      ruleset: bloss,
     });
     expect(mailCut.damage).toBeLessThan(unarmoredCut.damage * 0.15);
 

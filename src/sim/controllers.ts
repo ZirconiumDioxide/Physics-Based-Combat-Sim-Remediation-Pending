@@ -604,10 +604,86 @@ export class ScriptedFighterController implements AgentController {
         ),
         wristPitch: 0.05,
         wristRoll: 0,
+        yieldIntent: 0.95,
         intentLabel: 'Yielded (Cover)',
         isAttacking: false,
         attackPhase: 'idle',
         guardPose: 'boxing_high',
+      };
+    }
+
+    if (
+      !this.standingOnly &&
+      obs.entities.opponentAlive &&
+      obs.ownConflictWeights &&
+      obs.ownConflictWeights[4] >= 2.4
+    ) {
+      const sinY = Math.sin(facingYaw);
+      const cosY = Math.cos(facingYaw);
+      const backSpeed = dist < 3.4 ? -0.35 : 0;
+      return {
+        moveVelocityXZ: {
+          x: sinY * backSpeed,
+          y: 0,
+          z: cosY * backSpeed,
+        },
+        facingYaw,
+        pelvisHeightOffset: -0.04,
+        torsoLeanPitch: 0.12,
+        torsoTwistYaw: 0,
+        torsoLateralBend: 0,
+        jointTargets: this.slewLimitJoints(
+          {
+            shoulderR: { eulerXYZ: { x: -1.42, y: 0.48, z: -0.22 }, stiffness: 165, damping: 12 },
+            elbowR: { eulerXYZ: { x: -1.82, y: 0, z: 0 }, stiffness: 135, damping: 10 },
+            wristR: { eulerXYZ: { x: 0.05, y: 0, z: 0 }, stiffness: 90, damping: 8 },
+            shoulderL: { eulerXYZ: { x: -1.42, y: -0.48, z: 0.22 }, stiffness: 165, damping: 12 },
+            elbowL: { eulerXYZ: { x: -1.82, y: 0, z: 0 }, stiffness: 135, damping: 10 },
+            wristL: { eulerXYZ: { x: 0.05, y: 0, z: 0 }, stiffness: 90, damping: 8 },
+          },
+          dt,
+          6.5,
+          obs.proprio.jointAngles,
+        ),
+        wristPitch: 0.05,
+        wristRoll: 0,
+        yieldIntent: 0.95,
+        intentLabel: 'Passive Yield',
+        isAttacking: false,
+        attackPhase: 'idle',
+        guardPose: 'boxing_high',
+      };
+    }
+
+    if (
+      !this.standingOnly &&
+      obs.entities.opponentAlive &&
+      obs.oppYielded &&
+      (!obs.ownConflictWeights || obs.ownConflictWeights[4] > 0.1)
+    ) {
+      const guard = guards[1] ?? guards[0];
+      return {
+        moveVelocityXZ: { x: 0, y: 0, z: 0 },
+        facingYaw,
+        pelvisHeightOffset: 0,
+        torsoLeanPitch: 0.05,
+        torsoTwistYaw: spec.isPolearm ? -0.46 : 0,
+        jointTargets: this.slewLimitJoints(
+          makeGuardJoints(
+            guard,
+            unarmed,
+            spec.hasShield,
+            Boolean(spec.isPolearm),
+            spec.isTwoHanded,
+          ),
+          dt,
+          5.5,
+          obs.proprio.jointAngles,
+        ),
+        intentLabel: 'Honoring Surrender',
+        isAttacking: false,
+        attackPhase: 'idle',
+        guardPose: guard,
       };
     }
 
@@ -694,13 +770,14 @@ export class ScriptedFighterController implements AgentController {
       flankPullZ = clamp(flankPullZ, -1.2, 1.2);
     }
 
-    // Reactive parry when opponent starts an attack within striking distance
+    // Reactive parry when visible opponent blade tip sweeps rapidly within striking distance
+    const oppWVel = obs.entities.opponentWeaponTipVel ?? obs.entities.opponentWeaponVel;
+    const oppWSpeed = oppWVel ? Math.hypot(oppWVel.x, oppWVel.y, oppWVel.z) : 0;
     if (
       !this.activeAttack &&
       this.parryTimer <= 0 &&
-      obs.entities.opponentIsAttacking &&
-      (obs.entities.opponentAttackPhase === 'windup' ||
-        obs.entities.opponentAttackPhase === 'active') &&
+      obs.entities.opponentVisible &&
+      oppWSpeed > 2.8 &&
       dist < spec.optimalRange + 0.65 &&
       this.rand() < 0.58
     ) {

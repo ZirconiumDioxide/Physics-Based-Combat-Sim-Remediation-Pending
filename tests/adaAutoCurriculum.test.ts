@@ -286,7 +286,7 @@ describe('Milestone 4.5 — AdA Episodic Memory, PLR, Kickstarting & Character C
 
       expect(upgraded.network.arch.contextDim).toBe(CONTEXT_DIM);
       expect(upgraded.network.arch.episodicSlots).toBe(32);
-      expect(upgraded.network.paramCount).toBeLessThan(42_000);
+      expect(upgraded.network.paramCount).toBeLessThan(65_000);
 
       const rng = new SeededPRNG(999);
       const pIn = makeRandVec(rng, PROPRIO_DIM, 0.5);

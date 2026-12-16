@@ -87,7 +87,7 @@ class SingleBladeRibbon {
     }
 
     const spec = getWeaponSpec(snap.weaponPreset);
-    if (!spec.isBladed && !spec.isBluntWeapon) {
+    if (!spec.isBladed && !spec.isBluntWeapon && !spec.isTrainingSteel) {
       this.clear();
       return { tipSpeed: 0 };
     }

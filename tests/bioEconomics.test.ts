@@ -216,7 +216,7 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
       damageDealtTotal: 0,
       damageTakenTotal: 0,
     });
-    expect(acceptedChannels.prize).toBeGreaterThan(2.0);
+    expect(acceptedChannels.prize).toBeGreaterThan(1.2);
     expect(acceptedChannels.restraint).toBe(0);
     worldA.dispose();
 
@@ -309,7 +309,7 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
       damageDealtTotal: 24,
       damageTakenTotal: 0,
     });
-    expect(execChannels.prize).toBeGreaterThan(2.0);
+    expect(execChannels.prize).toBeGreaterThan(1.2);
     expect(execChannels.restraint).toBe(0);
     worldC.dispose();
   });
@@ -353,11 +353,11 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     world.dispose();
   });
 
-  it('4. RL 2.0 5-Channel Critic & 15D Action Gradcheck + Legacy 14D/4-Channel Backward Compatibility', () => {
-    // 4a. Central finite-difference analytic gradcheck on 5-channel critic + 15D action network
-    expect(ACTION_DIM).toBe(15);
+  it('4. RL 2.0 5-Channel Critic & 22D Action Gradcheck + Legacy 14D/4-Channel Backward Compatibility', () => {
+    // 4a. Central finite-difference analytic gradcheck on 5-channel critic + 22D action network
+    expect(ACTION_DIM).toBe(22);
     expect(VALUE_CHANNELS).toBe(5);
-    expect(DEFAULT_RL2_ARCH.actionDim).toBe(15);
+    expect(DEFAULT_RL2_ARCH.actionDim).toBe(22);
     expect(DEFAULT_RL2_ARCH.valueChannels).toBe(5);
 
     const tinyArch: RL2ArchConfig = {
@@ -368,7 +368,7 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
       hiddenDim: 6,
       numExperts: 3,
       expertHiddenDim: 4,
-      actionDim: 15,
+      actionDim: 22,
       valueChannels: 5,
       criticHiddenDim: 6,
       gateAlpha: 0.65,
@@ -512,12 +512,12 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     expect(relErr).toBeLessThan(2e-3);
     expect(cosSim).toBeGreaterThan(0.9999);
 
-    // 4b. Verify initial 15D policy does NOT surrender on frame 1 (ReLU(tanh(mu[14])) === 0)
+    // 4b. Verify initial 22D policy does NOT surrender on frame 1 (ReLU(tanh(mu[21])) === 0)
     const freshNet = new RL2ActorCritic(DEFAULT_RL2_ARCH, 777);
     const zeroP = new Float32Array(DEFAULT_RL2_ARCH.proprioDim);
     const zeroC = new Float32Array(DEFAULT_RL2_ARCH.contextDim);
     const initOut = freshNet.step(zeroP, zeroC);
-    expect(initOut.mu.length).toBe(15);
+    expect(initOut.mu.length).toBe(22);
     expect(initOut.values.length).toBe(5);
     expect(computeYieldIntent(initOut.mu[YIELD_ACTION_INDEX])).toBe(0);
 
@@ -538,17 +538,17 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     });
 
     const loaded = RL2ActorCritic.fromJSON(legacyJson);
-    expect(loaded.network.arch.actionDim).toBe(15);
+    expect(loaded.network.arch.actionDim).toBe(22);
     expect(loaded.network.arch.valueChannels).toBe(5);
     const loadedOut = loaded.network.step(new Float32Array(51), new Float32Array(48));
-    expect(loadedOut.mu.length).toBe(15);
+    expect(loadedOut.mu.length).toBe(22);
     expect(loadedOut.values.length).toBe(5);
-    // Upgraded dim 14 starts at neutral non-yielding bias (-1.2 -> yieldIntent === 0)
+    // Upgraded dim 21 starts at neutral non-yielding bias (-1.2 -> yieldIntent === 0)
     expect(computeYieldIntent(loadedOut.mu[YIELD_ACTION_INDEX])).toBe(0);
     // Upgraded channel 4 (restraint) starts cleanly at 0
     expect(loadedOut.values[4]).toBeCloseTo(0, 5);
 
-    // Upgrade to full DEFAULT_RL2_ARCH (51 proprio, 51 context, 16 EntityAttn, 15 action, 5 value channels)
+    // Upgrade to full DEFAULT_RL2_ARCH (97 proprio, 87 context, 16 EntityAttn, 22 action, 5 value channels)
     const fullUpgraded = RL2ActorCritic.upgradeCheckpointToArch(
       loaded.network,
       loaded.proprioRms,
@@ -557,15 +557,15 @@ describe('Milestone 4.4 — Bio-Economic Conflict Engine, Emergent Surrender & 5
     );
     expect(fullUpgraded.network.paramCount).toBe(freshNet.paramCount);
 
-    // 4d. Backward compatibility: legacy 14D SerializedNeuralPolicy loads cleanly as 15D
+    // 4d. Backward compatibility: legacy 14D SerializedNeuralPolicy loads cleanly as 22D
     const legacyMlpArch = { ...DEFAULT_POLICY_ARCH, actionDim: 14 };
     const legacyMlp = new NeuralPolicy(legacyMlpArch, 123);
     const legacyMlpJson: SerializedNeuralPolicy = legacyMlp.toJSON();
     expect(legacyMlpJson.arch.actionDim).toBe(14);
     const upgradedMlp = NeuralPolicy.fromJSON(legacyMlpJson);
-    expect(upgradedMlp.arch.actionDim).toBe(15);
+    expect(upgradedMlp.arch.actionDim).toBe(22);
     const mlpAct = upgradedMlp.forward(new Float32Array(DEFAULT_POLICY_ARCH.obsDim));
-    expect(mlpAct.length).toBe(15);
+    expect(mlpAct.length).toBe(22);
     expect(computeYieldIntent(mlpAct[YIELD_ACTION_INDEX])).toBe(0);
   });
 });

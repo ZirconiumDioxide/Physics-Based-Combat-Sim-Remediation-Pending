@@ -298,6 +298,9 @@ export function collectRL2RolloutBatch(params: {
     blueCtrl.reset();
 
     let prevStepScalarReward = 0;
+    const initBio = world.getFighterRig('red').bioenergetics;
+    let prevKcalBurned = initBio?.kcalBurned ?? 0;
+    let prevOxygenDebtJ = initBio?.oxygenDebtJ ?? 0;
     const epStartStepIdx = stepIdx;
     let epControlSteps = 0;
     let epDamageDealt = 0;
@@ -416,7 +419,12 @@ export function collectRL2RolloutBatch(params: {
         isTimeout,
         damageDealtTotal: epDamageDealt,
         damageTakenTotal: epDamageTaken,
+        prevKcalBurned,
+        prevOxygenDebtJ,
       });
+      const stepBio = world.getFighterRig('red').bioenergetics;
+      prevKcalBurned = stepBio?.kcalBurned ?? prevKcalBurned;
+      prevOxygenDebtJ = stepBio?.oxygenDebtJ ?? prevOxygenDebtJ;
 
       const rec = redCtrl.getLastStepRecord();
       if (rec) {

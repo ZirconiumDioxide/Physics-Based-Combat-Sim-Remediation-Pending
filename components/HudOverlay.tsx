@@ -74,7 +74,10 @@ interface HudOverlayProps {
 
 const REGION_SHORT_LABELS: Record<AnatomicalRegion, string> = {
   head: 'HEAD',
-  torso: 'TORSO',
+  chest: 'CHEST',
+  abdomen: 'ABD',
+  clavicleL: 'L-CLAV',
+  clavicleR: 'R-CLAV',
   armL: 'L-ARM',
   armR: 'R-ARM',
   legL: 'L-LEG',
@@ -140,7 +143,17 @@ function getActiveLimbInjuries(f: FighterStatusSnapshot): LimbInjuryTag[] {
   const phys = f.physiology;
   if (!phys) return [];
   const tags: LimbInjuryTag[] = [];
-  const order: AnatomicalRegion[] = ['head', 'torso', 'armR', 'armL', 'legR', 'legL'];
+  const order: AnatomicalRegion[] = [
+    'head',
+    'chest',
+    'abdomen',
+    'clavicleR',
+    'clavicleL',
+    'armR',
+    'armL',
+    'legR',
+    'legL',
+  ];
   for (const id of order) {
     const r = phys.regions[id];
     if (!r) continue;
@@ -191,6 +204,9 @@ function renderStatusTags(f: FighterStatusSnapshot): Array<{ text: string; cls: 
         text: `CONC ${Math.round(f.physiology?.peakHeadG ?? 0)}G`,
         cls: 'text-violet-200 border-violet-400/55 bg-violet-950/80',
       });
+    }
+    if ((f.physiology?.visceralKnockdownTimer ?? 0) > 0.05) {
+      tags.push({ text: 'VISCERAL', cls: 'text-amber-200 border-amber-400/55 bg-amber-950/80' });
     }
     if (f.escalated) {
       tags.push({ text: 'ESCALATED', cls: 'text-orange-200 border-orange-400/55 bg-orange-950/80' });

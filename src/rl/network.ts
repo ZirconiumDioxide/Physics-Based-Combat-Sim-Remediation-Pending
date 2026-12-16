@@ -1,7 +1,12 @@
 // Pure TypeScript Float32Array Recurrent MLP (tiny Elman hidden state + 2 hidden layers)
 // Zero ML dependencies, microsecond forward pass, zero GC churn, full JSON serialization.
 
-import { ACTION_DIM, YIELD_ACTION_INDEX, YIELD_INIT_BIAS } from './actionAdapter';
+import {
+  ACTION_DIM,
+  mapLegacyActionIndex,
+  YIELD_ACTION_INDEX,
+  YIELD_INIT_BIAS,
+} from './actionAdapter';
 import { OBS_DIM } from './obsEncoder';
 import { SeededRng } from './prng';
 
@@ -14,11 +19,11 @@ export interface PolicyArchitecture {
 }
 
 export const DEFAULT_POLICY_ARCH: PolicyArchitecture = {
-  obsDim: OBS_DIM, // 48
+  obsDim: OBS_DIM, // 49
   recurrentDim: 12, // tiny Elman recurrent context
   hidden1: 32, // first 12 units carry recurrent memory to next tick
   hidden2: 24,
-  actionDim: ACTION_DIM, // 15
+  actionDim: ACTION_DIM, // 22
 };
 
 export interface SerializedNeuralPolicy {
@@ -221,9 +226,9 @@ export class NeuralPolicy {
         `Serialized policy param count mismatch: expected ${expected}, got ${data.params.length}`,
       );
     }
-    // Backward compatibility: cleanly upgrade legacy 14D saved JSON policies to 15D
-    // by zero-padding row 14 of W3 and initializing b3[14] = -1.2 (yieldIntent === 0)
-    if (data.arch.actionDim === 14 && ACTION_DIM === 15) {
+    // Backward compatibility: cleanly upgrade legacy 14D/15D saved JSON policies to 22D
+    if (data.arch.actionDim < ACTION_DIM) {
+      const oldADim = data.arch.actionDim;
       const upgradedArch: PolicyArchitecture = {
         ...data.arch,
         actionDim: ACTION_DIM,
@@ -234,20 +239,28 @@ export class NeuralPolicy {
       const oldW2 = data.arch.hidden1 * data.arch.hidden2;
       const oldB2 = data.arch.hidden2;
       const prefixLen = oldW1 + oldB1 + oldW2 + oldB2;
-      const oldW3Len = data.arch.hidden2 * 14;
-      const oldOffB3 = prefixLen + oldW3Len;
+      const h2 = data.arch.hidden2;
+      const oldW3Offset = prefixLen;
+      const oldOffB3 = prefixLen + h2 * oldADim;
 
       const upgradedParams = new Float32Array(computeParamCount(upgradedArch));
-      // Copy W1, b1, W2, b2, and first 14 rows of W3 verbatim
-      for (let i = 0; i < prefixLen + oldW3Len; i++) {
+      for (let i = 0; i < prefixLen; i++) {
         upgradedParams[i] = data.params[i];
       }
-      // Row 14 of W3 stays 0.0; copy b3[0..13] and set b3[14] = -1.2
-      const newOffB3 = prefixLen + data.arch.hidden2 * ACTION_DIM;
-      for (let j = 0; j < 14; j++) {
-        upgradedParams[newOffB3 + j] = data.params[oldOffB3 + j];
+      const newW3Offset = prefixLen;
+      const newOffB3 = prefixLen + h2 * ACTION_DIM;
+      for (let r = 0; r < oldADim; r++) {
+        const dstR = mapLegacyActionIndex(r, oldADim);
+        if (dstR < 0 || dstR >= ACTION_DIM) continue;
+        for (let c = 0; c < h2; c++) {
+          upgradedParams[newW3Offset + dstR * h2 + c] =
+            data.params[oldW3Offset + r * h2 + c];
+        }
+        upgradedParams[newOffB3 + dstR] = data.params[oldOffB3 + r];
       }
-      upgradedParams[newOffB3 + YIELD_ACTION_INDEX] = YIELD_INIT_BIAS;
+      if (oldADim <= 14 && ACTION_DIM > YIELD_ACTION_INDEX) {
+        upgradedParams[newOffB3 + YIELD_ACTION_INDEX] = YIELD_INIT_BIAS;
+      }
       return new NeuralPolicy(upgradedArch, 1, upgradedParams);
     }
     return new NeuralPolicy(data.arch, 1, new Float32Array(data.params));

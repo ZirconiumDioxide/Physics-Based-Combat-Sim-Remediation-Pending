@@ -265,8 +265,8 @@ export class ProceduralSoundEngine {
       return;
     }
 
-    if (ev.type === 'RESTRAINT_VIOLATION') {
-      // Crisp urgent two-pulse warning tone
+    if (ev.type === 'RESTRAINT_VIOLATION' || ev.type === 'PERFIDY') {
+      // Crisp urgent dissonant two-pulse warning tone
       this.playMetallicChord(ctx, now, [415, 587], 0.09, 0.16);
       this.playMetallicChord(ctx, now + 0.14, [370, 523], 0.08, 0.18);
       return;

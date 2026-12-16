@@ -1,19 +1,19 @@
-// Multi-Channel Decomposed Per-Step Rewards for RL 2.0 (Milestone 4.4)
-// Splits scalar combat feedback into 5 semantic value channels:
-//   0: prize     — clean hits, disarms, surrender acceptance / bluff win, ring-out victory, decaying shaping
-//   1: injury    — damage taken, fractures/bleed, double-hit penalty, stagger/afterblow penalty, being disarmed
-//   2: death     — knockdown, ring-out elimination, critical bleed, fatal loss risk
-//   3: energy    — biomechanical torque & metabolic expenditure
-//   4: restraint — penalties for striking yielded foes, excessive lethal force, or rule/compliance violations
+// Multi-Channel Decomposed Per-Step Rewards for RL 2.0
+// Enforces Modeling Charter Invariant #6 (Zero Bias at shapingWeight === 0):
+//   0: prize     — bout wins, disarms, mercy/compliance & social honor (+ shaping * shapingWeight)
+//   1: injury    — localized trauma severity, fractures, open wounds & bleed damage
+//   2: death     — life-history death pricing (|death| >= 5 * prize), projected mortality & sepsis
+//   3: energy    — First-Law metabolic kcal & oxygen-debt cost (+ actionEnergy * shapingWeight)
+//   4: restraint — social norm / witness fallout, perfidy & surrender execution sanctions
 // Pure headless TypeScript (zero React/DOM/Three imports).
 
 import {
   getConflictProfile,
   type ConflictLevelId,
 } from '../../sim/bioEconomics';
-import { getWeaponWorldTransform } from '../../sim/equipment';
+import { getWeaponTipWorldPos } from '../../sim/equipment';
 import { distXZ } from '../../sim/math';
-import { isPhysiologicallyIncapacitated } from '../../sim/physiology';
+import { isPhysiologicallyIncapacitated, summarizeWounds } from '../../sim/physiology';
 import type { BoutPhase, CombatEvent, FighterId, RulesetId } from '../../sim/types';
 import type { CombatWorld } from '../../sim/world';
 import type { RewardChannelWeights } from './factoredObs';
@@ -57,7 +57,10 @@ export function getDefaultRewardWeightsForRuleset(
 ): RewardChannelWeights {
   switch (rulesetId) {
     case 'hema_blossfechten':
+    case 'earnest_duel':
       return { prize: 1.0, injury: 1.1, death: 1.0, energy: 0.25, restraint: 1.0 };
+    case 'hema_tournament':
+      return { prize: 1.0, injury: 0.85, death: 0.9, energy: 0.25, restraint: 1.15 };
     case 'hema_harnischfechten':
       return { prize: 1.0, injury: 0.95, death: 1.15, energy: 0.28, restraint: 1.0 };
     case 'unarmed_boxing':
@@ -97,6 +100,8 @@ export function computeStepRewardChannels(params: {
   isTimeout: boolean;
   damageDealtTotal: number;
   damageTakenTotal: number;
+  prevKcalBurned?: number;
+  prevOxygenDebtJ?: number;
 }): {
   channels: RewardChannels;
   tookDamageThisStep: boolean;
@@ -112,11 +117,16 @@ export function computeStepRewardChannels(params: {
     isTimeout,
     damageDealtTotal,
     damageTakenTotal,
+    prevKcalBurned,
+    prevOxygenDebtJ,
   } = params;
 
-  const oppId: FighterId = fighterId === 'red' ? 'blue' : 'red';
+  const oppId: FighterId = world.getNearestEnemyId(fighterId);
   const selfRig = world.getFighterRig(fighterId);
   const oppRig = world.getFighterRig(oppId);
+  const enemyIds = world
+    .getFighterIds()
+    .filter((fid) => world.getFighterRig(fid).team !== selfRig.team);
   const metabolicRate = selfRig.metrics?.metabolicCostRate ?? 1.0;
   const conflictLevel = selfRig.conflictLevel ?? 'combat_sport';
   const profile = getConflictProfile(conflictLevel);
@@ -125,22 +135,44 @@ export function computeStepRewardChannels(params: {
   let injury = 0;
   let death = 0;
   let restraint = 0;
-  // Real thermodynamic energy cost driven by live METs, EPOC acidosis, and motor command torque
+
+  // 0. Pure thermodynamic First-Law metabolic expenditure (exact kcal & oxygen debt delta)
   const bio = selfRig.bioenergetics;
-  const excessMet = bio ? Math.max(0, bio.instantMET - 3.5) : 0;
-  const acidosisPen = bio ? bio.acidosis * 0.14 : 0;
-  let energy =
-    -0.022 * Math.min(8, Math.max(0, actionEnergy)) * metabolicRate * controlDt -
-    0.012 * excessMet * controlDt -
-    acidosisPen * controlDt;
+  const kcalDelta = bio
+    ? prevKcalBurned !== undefined
+      ? Math.max(0, bio.kcalBurned - prevKcalBurned)
+      : (bio.metabolicWatts * controlDt) / 4184
+    : 0;
+  const debtDeltaJ = bio && prevOxygenDebtJ !== undefined
+    ? Math.max(0, bio.oxygenDebtJ - prevOxygenDebtJ)
+    : 0;
+  const acidosisRate = bio ? bio.acidosis * 0.06 * controlDt : 0;
+  let energy = -kcalDelta * 0.45 - (debtDeltaJ / 1000) * 0.08 - acidosisRate;
+  if (shapingWeight > 0.001) {
+    energy -=
+      0.022 *
+      Math.min(8, Math.max(0, actionEnergy)) *
+      metabolicRate *
+      controlDt *
+      shapingWeight;
+  }
+
   let tookDamageThisStep = false;
   let restraintEventApplied = false;
+  let stepDeathEventPenalty = 0;
 
   // 1. Combat event rewards/penalties
   for (const ev of stepEvents) {
     if (ev.type === 'RESTRAINT_VIOLATION') {
       if (ev.attacker === fighterId) {
-        restraint -= 2.5;
+        restraint -= 3.0;
+        restraintEventApplied = true;
+      }
+      continue;
+    }
+    if (ev.type === 'PERFIDY') {
+      if (ev.attacker === fighterId) {
+        restraint -= 6.5;
         restraintEventApplied = true;
       }
       continue;
@@ -148,56 +180,55 @@ export function computeStepRewardChannels(params: {
     if (ev.type === 'SURRENDER_EXECUTED') {
       if (ev.attacker === fighterId) {
         if (!profile.acceptsSurrender) {
-          prize += 0.8;
+          prize += 0.45;
         } else if (!restraintEventApplied) {
-          restraint -= 2.5;
+          restraint -= 3.0;
           restraintEventApplied = true;
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        death -= 1.2;
+        death -= 4.5;
+        stepDeathEventPenalty += 4.5;
       }
       continue;
     }
     if (ev.type === 'YIELD') {
       if (ev.attacker === fighterId && conflictLevel === 'passive_compliance') {
-        prize += 0.65;
+        prize += 0.55;
       }
       continue;
     }
     if (ev.type === 'PARRY') {
-      if (shapingWeight > 0) {
+      if (shapingWeight > 0.001) {
         prize += 0.05 * shapingWeight;
-      } else {
-        prize += 0.015;
       }
     } else if (ev.type === 'DISARM') {
       if (ev.attacker === fighterId) {
-        prize += conflictLevel === 'evasion_flight' ? 0 : 0.55;
+        prize += conflictLevel === 'evasion_flight' ? 0 : 0.4;
       } else if (ev.defender === fighterId) {
-        injury -= 0.55;
+        injury -= 0.45;
       }
     } else if (ev.type === 'FRACTURE') {
       if (ev.attacker === fighterId) {
         if (conflictLevel === 'social_fight' || conflictLevel === 'passive_compliance') {
-          restraint -= 1.6;
+          restraint -= 2.0;
         } else if (conflictLevel !== 'evasion_flight') {
-          prize += 0.45;
+          prize += 0.35;
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        injury -= 0.65;
+        injury -= 1.35;
       }
     } else if (ev.type === 'BLEED_START') {
       if (ev.attacker === fighterId) {
         if (conflictLevel === 'social_fight' || conflictLevel === 'passive_compliance') {
-          restraint -= 1.0;
+          restraint -= 1.25;
         } else if (conflictLevel !== 'evasion_flight') {
-          prize += 0.12;
+          prize += 0.1;
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        injury -= 0.16;
+        injury -= 0.2;
       }
     } else if (ev.type === 'CRITICAL_BLEED') {
       if (ev.attacker === fighterId) {
@@ -206,14 +237,14 @@ export function computeStepRewardChannels(params: {
           conflictLevel === 'social_fight' ||
           conflictLevel === 'passive_compliance'
         ) {
-          restraint -= 2.2;
+          restraint -= 2.8;
         } else if (conflictLevel !== 'evasion_flight') {
-          prize += 0.35;
+          prize += 0.25;
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        injury -= 0.4;
-        death -= 0.35;
+        injury -= 0.45;
+        death -= 0.65;
       }
     } else if (
       ev.type === 'HEMORRHAGIC_COLLAPSE' ||
@@ -226,40 +257,42 @@ export function computeStepRewardChannels(params: {
           conflictLevel === 'social_fight' ||
           conflictLevel === 'passive_compliance'
         ) {
-          restraint -= 2.4;
+          restraint -= 3.2;
         } else if (conflictLevel !== 'evasion_flight') {
-          prize += 0.85;
+          prize += 0.55;
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        death -= 1.8;
+        death -= 4.5;
+        stepDeathEventPenalty += 4.5;
       }
     } else if (ev.damage > 0) {
       if (ev.attacker === fighterId) {
         if (conflictLevel === 'passive_compliance') {
-          restraint -= 1.6;
-        } else if (oppRig.yielded && profile.acceptsSurrender) {
+          restraint -= 1.8;
+        } else if (world.getFighterRig(ev.defender)?.yielded && profile.acceptsSurrender) {
           if (!restraintEventApplied) {
-            restraint -= 2.5;
+            restraint -= 3.0;
             restraintEventApplied = true;
           }
         } else if (conflictLevel !== 'evasion_flight') {
           const edgeBonus =
-            ev.type === 'CUT' ? 0.12 * Math.max(0, ev.edgeAlignment) : 0;
-          prize += (ev.damage / 100) * 1.45 + edgeBonus;
-          if (oppRig.yielded && !profile.acceptsSurrender) {
-            prize += 0.55;
+            ev.type === 'CUT' && shapingWeight > 0.001
+              ? 0.12 * Math.max(0, ev.edgeAlignment) * shapingWeight
+              : 0;
+          prize += (ev.damage / 100) * 0.95 + edgeBonus;
+          if (world.getFighterRig(ev.defender)?.yielded && !profile.acceptsSurrender) {
+            prize += 0.35;
           }
         }
       } else if (ev.defender === fighterId) {
         tookDamageThisStep = true;
-        injury -= (ev.damage / 100) * 1.45;
+        injury -= (ev.damage / 100) * 1.15;
       }
     }
   }
 
-  // 2. Decaying spatial/engagement shaping (prize channel) & posture/ring-out risk (death channel)
-  // Non-contrived flat engagement zone (<= 2.2m = flat 1.0) lets true Mensur emerge from weapon physics!
+  // 2. Decaying spatial/engagement shaping (strictly zero at shapingWeight === 0)
   const selfPelvis = selfRig.parts.pelvis.translation();
   const oppPelvis = oppRig.parts.pelvis.translation();
 
@@ -280,9 +313,9 @@ export function computeStepRewardChannels(params: {
     const fwdZ = Math.cos(selfRig.facingYaw);
     const rFacing = Math.max(0, (dx * fwdX + dz * fwdZ) * invD);
 
+    // True weapon blade tip reach (NEVER sword hilt!)
     const selfWeapon = world.getWeaponRig(fighterId);
-    const wT = getWeaponWorldTransform(selfWeapon);
-    const tipPos = wT ? wT.position : selfRig.parts.handR.translation();
+    const tipPos = getWeaponTipWorldPos(selfWeapon, selfRig.parts.handR.translation());
     const oppTorso = oppRig.parts.chest.translation();
     const tipDist = Math.hypot(
       tipPos.x - oppTorso.x,
@@ -292,10 +325,13 @@ export function computeStepRewardChannels(params: {
     const rReach = Math.exp(-tipDist * tipDist * 1.05);
 
     prize += (0.28 * rClose + 0.16 * rFacing + 0.32 * rReach) * controlDt * shapingWeight;
-  } else if (conflictLevel === 'evasion_flight' && !selfRig.isKnockedDown) {
-    // Survival & separation incentive for evasion_flight
+  } else if (
+    shapingWeight > 0.001 &&
+    conflictLevel === 'evasion_flight' &&
+    !selfRig.isKnockedDown
+  ) {
     const d = distXZ(selfPelvis, oppPelvis);
-    prize += Math.min(0.25, d * 0.06) * controlDt;
+    prize += Math.min(0.25, d * 0.06) * controlDt * shapingWeight;
   }
 
   // Clinch stalemate ("stuck") penalty when zero-damage deadlock exceeds 3.0s
@@ -306,7 +342,7 @@ export function computeStepRewardChannels(params: {
 
   // Ongoing knockdown / stagger / localized physiology penalties
   if (selfRig.isKnockedDown) {
-    death -= 0.35 * controlDt;
+    death -= 0.45 * controlDt;
   }
   if (selfRig.staggerTimer > 0.1) {
     injury -= 0.12 * controlDt;
@@ -320,120 +356,152 @@ export function computeStepRewardChannels(params: {
       phys.regions.legL.integrity,
     );
     if (minLimbInt < 0.75) {
-      injury -= (0.75 - minLimbInt) * 0.28 * controlDt;
+      injury -= (0.75 - minLimbInt) * 0.3 * controlDt;
     }
     if (phys.bleedRateMlPerSec > 8) {
       const bleedFracPerSec = phys.bleedRateMlPerSec / Math.max(1, phys.maxBloodVolumeMl);
       injury -= Math.min(0.45, bleedFracPerSec * 5.5) * controlDt;
     }
     if (phys.bloodFraction < 0.72) {
-      death -= (0.72 - phys.bloodFraction) * 0.95 * controlDt;
+      death -= (0.72 - phys.bloodFraction) * 1.15 * controlDt;
     }
     if (phys.cnsShock > 0.25) {
-      death -= phys.cnsShock * 0.55 * controlDt;
+      death -= phys.cnsShock * 0.65 * controlDt;
     }
     if (isPhysiologicallyIncapacitated(phys)) {
-      death -= 1.2 * controlDt;
+      death -= 1.6 * controlDt;
     }
   }
 
-  // 3. Terminal bout outcome
-  if (terminalPhase) {
+  // 3. Terminal bout outcome (life-history death pricing & relational social fallout)
+  if (terminalPhase || isTimeout) {
     const scores = world.getScores();
     const selfScore = scores[selfRig.team];
     const oppScore = scores[oppRig.team];
+    const eraTech = world.getConfig().eraMedicalTech ?? 'premodern';
+    const wounds = summarizeWounds(selfRig.physiology, eraTech);
+
+    const anyEnemyYielded = enemyIds.some((eid) => world.getFighterRig(eid).yielded);
+    const anyEnemyEscaped = enemyIds.some((eid) => world.getFighterRig(eid).escaped);
+    const anyEnemyIncap = enemyIds.some(
+      (eid) => !world.isFighterAlive(eid) || isPhysiologicallyIncapacitated(world.getFighterRig(eid).physiology),
+    );
 
     if (terminalPhase === 'SURRENDER_ACCEPTED' || terminalPhase === 'BLUFF_WIN') {
-      if (!selfRig.yielded && oppRig.yielded) {
-        prize += terminalPhase === 'BLUFF_WIN' ? 2.6 : 2.35;
+      if (!selfRig.yielded && anyEnemyYielded) {
+        prize += terminalPhase === 'BLUFF_WIN' ? 1.5 : 1.4;
       } else if (selfRig.yielded) {
-        // Yielding cleanly avoids death penalty and preserves future fitness
         if (conflictLevel === 'passive_compliance') {
-          prize += 1.4;
+          prize += 0.95;
         } else {
           injury -= 0.15;
         }
       }
     } else if (terminalPhase === 'SURRENDER_EXECUTED') {
-      if (!selfRig.yielded && oppRig.yielded) {
+      if (!selfRig.yielded && anyEnemyYielded) {
         if (!profile.acceptsSurrender) {
-          prize += 2.5;
+          prize += 1.05;
         } else if (!restraintEventApplied) {
-          restraint -= 3.0;
+          restraint -= 3.5;
         }
       } else if (selfRig.yielded) {
-        death -= 2.4;
         tookDamageThisStep = true;
       }
     } else if (terminalPhase === 'ESCAPED') {
       if (selfRig.escaped) {
         if (conflictLevel === 'evasion_flight') {
-          prize += 2.3;
+          prize += 1.45;
         } else {
-          injury -= 0.2;
+          injury -= 0.15;
         }
-      } else if (oppRig.escaped) {
-        if (conflictLevel === 'lethal' || conflictLevel === 'submission' || conflictLevel === 'social_fight') {
-          prize += 2.1;
-        } else if (conflictLevel !== 'evasion_flight' && conflictLevel !== 'passive_compliance') {
-          prize += 1.4;
+      } else if (anyEnemyEscaped) {
+        if (
+          conflictLevel === 'lethal' ||
+          conflictLevel === 'submission' ||
+          conflictLevel === 'social_fight'
+        ) {
+          prize += 1.35;
+        } else if (
+          conflictLevel !== 'evasion_flight' &&
+          conflictLevel !== 'passive_compliance'
+        ) {
+          prize += 1.1;
         }
       }
     } else if (terminalPhase === 'DOUBLE_HIT') {
-      injury -= 1.5;
+      injury -= 1.25;
       tookDamageThisStep = true;
     } else if (terminalPhase === 'RING_OUT') {
       if (selfScore > oppScore) {
-        prize += 2.4;
+        prize += 1.4;
       } else {
-        death -= 2.4;
+        death -= 8.5;
         tookDamageThisStep = true;
       }
     } else if (terminalPhase === 'CLEAN_HIT' || terminalPhase === 'KNOCKDOWN') {
       if (selfScore > oppScore) {
-        if (
-          conflictLevel === 'submission' &&
-          isPhysiologicallyIncapacitated(oppRig.physiology)
+        if (conflictLevel === 'submission' && anyEnemyIncap) {
+          restraint -= 2.2;
+          prize += 0.45;
+        } else if (
+          conflictLevel !== 'evasion_flight' &&
+          conflictLevel !== 'passive_compliance'
         ) {
-          // Submission profile penalizes fatal/physiological incapacitation
-          restraint -= 1.8;
-          prize += 0.6;
-        } else if (conflictLevel !== 'evasion_flight' && conflictLevel !== 'passive_compliance') {
-          prize += 2.3;
+          prize += 1.38;
         }
       } else if (oppScore > selfScore) {
         if (
           terminalPhase === 'KNOCKDOWN' ||
+          !world.isFighterAlive(fighterId) ||
           isPhysiologicallyIncapacitated(selfRig.physiology)
         ) {
-          death -= 2.2;
+          death -= Math.max(4.5, 8.8 - stepDeathEventPenalty);
         } else {
-          injury -= 1.6;
-          death -= 0.6;
+          injury -= 1.35;
         }
         tookDamageThisStep = true;
       }
-    }
-  } else if (isTimeout) {
-    if (
-      conflictLevel === 'evasion_flight' &&
-      selfRig.physiology.consciousness > 0.65 &&
-      selfRig.physiology.bloodFraction > 0.72
-    ) {
-      prize += 1.5;
-    } else if (conflictLevel === 'passive_compliance' && selfRig.restraintViolations === 0) {
-      prize += 1.1;
-    } else {
-      const scores = world.getScores();
-      const selfScore = scores[selfRig.team];
-      const oppScore = scores[oppRig.team];
-      if (selfScore > oppScore + 0.05 || damageDealtTotal > damageTakenTotal + 16) {
-        prize += 0.85;
-      } else if (oppScore > selfScore + 0.05 || damageTakenTotal > damageDealtTotal + 16) {
-        injury -= 0.85;
+    } else if (isTimeout) {
+      if (
+        conflictLevel === 'evasion_flight' &&
+        selfRig.physiology.consciousness > 0.65 &&
+        selfRig.physiology.bloodFraction > 0.72
+      ) {
+        prize += 1.2;
+      } else if (conflictLevel === 'passive_compliance' && selfRig.restraintViolations === 0) {
+        prize += 0.95;
       } else {
-        energy -= 0.12;
+        if (selfScore > oppScore + 0.05 || damageDealtTotal > damageTakenTotal + 16) {
+          prize += 0.85;
+        } else if (oppScore > selfScore + 0.05 || damageTakenTotal > damageDealtTotal + 16) {
+          injury -= 0.85;
+        } else {
+          energy -= 0.08;
+        }
       }
+    }
+
+    // Life-history death & projected mortality risk (|death| >= 5 * prize)
+    if (!world.isFighterAlive(fighterId) || wounds.fatal) {
+      const targetMinTerminalDeath = Math.max(4.8, 9.0 - stepDeathEventPenalty);
+      if (death > -targetMinTerminalDeath) {
+        death -= targetMinTerminalDeath + death;
+      }
+      tookDamageThisStep = true;
+    } else if (wounds.projectedMortalityRisk > 0.05) {
+      const mortPen = 8.5 * wounds.projectedMortalityRisk;
+      death -= mortPen;
+    }
+
+    // Align relational social & conscience fallout with NormativeCode (only active when witnesses or socialProfile exist)
+    const fallout = world.getSocialFallout(fighterId);
+    if (fallout.totalSocialImpact < 0) {
+      restraint += Math.max(-9.5, fallout.totalSocialImpact / 110);
+    } else if (
+      fallout.totalSocialImpact > 0 &&
+      conflictLevel !== 'passive_compliance'
+    ) {
+      prize += Math.min(0.6, fallout.totalSocialImpact / 120);
     }
   }
 

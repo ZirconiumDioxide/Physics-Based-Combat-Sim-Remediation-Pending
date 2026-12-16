@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { SeededPRNG } from '../src/rl/prng';
 import {
   CONTEXT_DIM,
+  CONTEXT_IDX,
   FactoredObsEncoder,
   PROPRIO_DIM,
+  PROPRIO_IDX,
 } from '../src/rl/v2/factoredObs';
 import {
   DEFAULT_RL2_ARCH,
@@ -64,6 +66,8 @@ describe('Milestone 4.1: Morphology Scaling, Asymmetric Latency, Metabolic Budge
     let redGroundedTicks = 0;
     let blueGroundedTicks = 0;
     let ogreOffhandGripTicks = 0;
+    let redAliveTicks = 0;
+    let blueAliveTicks = 0;
     let redPelvisSumY = 0;
     let bluePelvisSumY = 0;
 
@@ -84,15 +88,23 @@ describe('Milestone 4.1: Morphology Scaling, Asymmetric Latency, Metabolic Budge
         }
       }
 
-      redPelvisSumY += rRig.parts.pelvis.translation().y;
-      bluePelvisSumY += bRig.parts.pelvis.translation().y;
+      if (world.isFighterAlive('red')) {
+        redAliveTicks += 1;
+        redPelvisSumY += rRig.parts.pelvis.translation().y;
+      }
+      if (world.isFighterAlive('blue')) {
+        blueAliveTicks += 1;
+        bluePelvisSumY += bRig.parts.pelvis.translation().y;
+      }
       if (rRig.footwork.leftFootGrounded || rRig.footwork.rightFootGrounded) redGroundedTicks += 1;
       if (bRig.footwork.leftFootGrounded || bRig.footwork.rightFootGrounded) blueGroundedTicks += 1;
       if (rWeapon.offhandGripActive) ogreOffhandGripTicks += 1;
     }
 
-    const avgRedPelvisY = redPelvisSumY / steps4s;
-    const avgBluePelvisY = bluePelvisSumY / steps4s;
+    expect(redAliveTicks).toBeGreaterThan(steps4s * 0.4);
+    expect(blueAliveTicks).toBeGreaterThan(steps4s * 0.4);
+    const avgRedPelvisY = redPelvisSumY / redAliveTicks;
+    const avgBluePelvisY = bluePelvisSumY / blueAliveTicks;
     expect(avgRedPelvisY).toBeGreaterThan(redRig0.scaledSpecs.basePelvisY * 0.78);
     expect(avgBluePelvisY).toBeGreaterThan(blueRig0.scaledSpecs.basePelvisY * 0.78);
     // R1 glass_prodigy (heightScale 0.96) vs ogre (1.35) + R2 wounded-leg load sag during live leg cuts keeps Ogre >0.20m taller on average
@@ -353,12 +365,12 @@ describe('Milestone 4.1: Morphology Scaling, Asymmetric Latency, Metabolic Budge
     expect(encoded.proprio.length).toBe(PROPRIO_DIM);
     expect(encoded.context.length).toBe(CONTEXT_DIM);
     // Ogre own heightScale - 1 = 0.35, armLengthScale - 1 = 0.20, massRatio - 1 > 1.8
-    expect(encoded.proprio[40]).toBeCloseTo(0.35, 2);
-    expect(encoded.proprio[41]).toBeCloseTo(0.20, 2);
-    expect(encoded.proprio[42]).toBeGreaterThan(1.5);
-    // Delayed opponent (Glass Prodigy) is smaller than Ogre -> negative relative cues at 45..47
-    expect(encoded.context[45]).toBeLessThan(-0.2);
-    expect(encoded.context[47]).toBeLessThan(-0.5);
+    expect(encoded.proprio[PROPRIO_IDX.heightDelta]).toBeCloseTo(0.35, 2);
+    expect(encoded.proprio[PROPRIO_IDX.armLengthDelta]).toBeCloseTo(0.20, 2);
+    expect(encoded.proprio[PROPRIO_IDX.massRatioDelta]).toBeGreaterThan(1.5);
+    // Delayed opponent (Glass Prodigy) is smaller than Ogre -> negative relative cues
+    expect(encoded.context[CONTEXT_IDX.oppScaleStart]).toBeLessThan(-0.2);
+    expect(encoded.context[CONTEXT_IDX.oppScaleStart + 2]).toBeLessThan(-0.5);
 
     // 4c. Backward compatibility: load a legacy Milestone 4.0 RL2PolicyJSON (contextDim = 45)
     const legacyArch: RL2ArchConfig = {
@@ -385,7 +397,7 @@ describe('Milestone 4.1: Morphology Scaling, Asymmetric Latency, Metabolic Budge
     expect(Number.isFinite(legacyAction.facingYaw)).toBe(true);
     expect(Number.isFinite(legacyAction.torsoTwistYaw)).toBe(true);
 
-    // Lossless upgrade to 48-dim DEFAULT_RL2_ARCH (for DPPOTrainer import/load)
+    // Lossless upgrade to current DEFAULT_RL2_ARCH (for DPPOTrainer import/load)
     const parsedLegacy = RL2ActorCritic.fromJSON(legacyJson);
     const upgraded = RL2ActorCritic.upgradeCheckpointToArch(
       parsedLegacy.network,
@@ -396,10 +408,10 @@ describe('Milestone 4.1: Morphology Scaling, Asymmetric Latency, Metabolic Budge
     expect(upgraded.network.arch.contextDim).toBe(CONTEXT_DIM);
     expect(upgraded.contextRms.dim).toBe(CONTEXT_DIM);
 
-    // Verify exact output equivalence when extra context channels 45..47 are zero
+    // Verify exact output equivalence when extra context channels beyond 45 are zero
     const pTest = new Float32Array(PROPRIO_DIM).fill(0.15);
     const c45 = new Float32Array(45).fill(-0.1);
-    const c48 = new Float32Array(48);
+    const c48 = new Float32Array(CONTEXT_DIM);
     c48.set(c45, 0);
     const out45 = parsedLegacy.network.forwardStep(
       pTest,
